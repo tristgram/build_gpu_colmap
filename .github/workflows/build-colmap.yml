@@ -42,7 +42,32 @@ env:
   VCPKG_BINARY_SOURCES: 'clear;x-gha,readwrite'
 
 jobs:
+  # A few minutes, before the two hour build: does our own solver compile, and
+  # does it give the right answers?
+  solver-check:
+    name: "Check the replacement solver"
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Compile and run
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          git clone --quiet --depth 1 --branch 3.4.1 https://gitlab.com/libeigen/eigen.git "$env:RUNNER_TEMP/eigen"
+          if ($LASTEXITCODE -ne 0) { throw "Eigen could not be fetched" }
+          New-Item -ItemType Directory -Force checks/colmap/optim | Out-Null
+          Copy-Item cmake/clean/sparse_cholesky.* checks/colmap/optim/
+          # First with Eigen's own checks on, then as in the real build.
+          foreach ($define in "/DCHECKS_ON", "/DNDEBUG") {
+            cl /nologo /std:c++17 /O2 /EHsc /openmp /bigobj /TP /DNOMINMAX $define /I checks /I "$env:RUNNER_TEMP/eigen" checks/sparse_cholesky_check.cc checks/colmap/optim/sparse_cholesky.cc /Fe:solver_check.exe
+            if ($LASTEXITCODE -ne 0) { throw "The solver does not compile ($define)" }
+            ./solver_check.exe
+            if ($LASTEXITCODE -ne 0) { throw "The solver gives wrong answers ($define)" }
+          }
+
   build:
+    needs: solver-check
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     strategy:
@@ -66,7 +91,7 @@ jobs:
             cudss: true
             caspar: false
             gui: false
-            name: "Windows CUDA12.8+cuDSS"
+            name: "Windows CUDA12.8+cuDSS clean"
 
     steps:
       - name: Checkout repository
@@ -490,6 +515,32 @@ jobs:
           echo "cuDSS libraries found:"
           ls -la build/install/colmap/lib/libcudss*.so*
 
+      # ==================== Clean bundle ====================
+      # Leaves only the DLLs colmap.exe asks for, checks that no part we may not
+      # hand on is left, and collects the license texts. A failure does not throw
+      # the two hour build away: it is uploaded as REJECTED and the job goes red
+      # at the end.
+      - name: Keep only what is needed and may be handed on (Windows)
+        id: clean
+        if: runner.os == 'Windows'
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          python scripts/keep_clean_bundle.py `
+            --bin build/install/colmap/bin `
+            --licenses build/install/colmap/licenses `
+            --vcpkg-share build/vcpkg_installed/x64-windows/share `
+            --license-file "colmap=third_party/colmap/COPYING.txt" `
+            --license-file "ceres-solver=third_party/ceres-solver/LICENSE" `
+            --license-file "vlfeat=third_party/colmap/src/thirdparty/VLFeat/LICENSE" `
+            --license-file "poissonrecon=third_party/colmap/src/thirdparty/PoissonRecon/LICENSE" `
+            --license-file "poselib=build/colmap/_deps/poselib-src/LICENSE" `
+            --license-file "faiss=build/colmap/_deps/faiss-src/LICENSE" `
+            --license-file "onnxruntime=build/colmap/_deps/onnxruntime-src/LICENSE" `
+            --license-file "onnxruntime-third-party=build/colmap/_deps/onnxruntime-src/ThirdPartyNotices.txt" `
+            --license-file "nvidia-cudss=$env:CUDSS_ROOT/LICENSE*"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
       # ==================== Verify Caspar ====================
       - name: Verify Caspar export (Windows)
         if: matrix.caspar && runner.os == 'Windows'
@@ -686,7 +737,8 @@ jobs:
           CUDSS_SUFFIX="${{ matrix.cudss && '-cuDSS' || '' }}"
           CASPAR_SUFFIX="${{ matrix.caspar && '-Caspar' || '' }}"
           GUI_SUFFIX="${{ matrix.gui && '-GUI' || '' }}"
-          echo "name=COLMAP-${VERSION}-${{ matrix.os }}-${CUDA_SUFFIX}${CUDSS_SUFFIX}${CASPAR_SUFFIX}${GUI_SUFFIX}" >> $GITHUB_OUTPUT
+          CLEAN_SUFFIX="${{ steps.clean.outcome == 'success' && '-clean' || '-REJECTED' }}"
+          echo "name=COLMAP-${VERSION}-${{ matrix.os }}-${CUDA_SUFFIX}${CUDSS_SUFFIX}${CASPAR_SUFFIX}${GUI_SUFFIX}${CLEAN_SUFFIX}" >> $GITHUB_OUTPUT
 
       - name: Generate build metadata
         shell: bash
@@ -702,6 +754,7 @@ jobs:
             --caspar "${{ matrix.caspar }}" \
             --cudss "${{ matrix.cudss }}" \
             --gui "${{ matrix.gui }}" \
+            --clean "${{ steps.clean.outcome == 'success' }}" \
             --cuda-arch "75;80;86;89;90"
 
       - name: Upload COLMAP to release (Linux)
@@ -716,7 +769,7 @@ jobs:
           gh release upload "${{ inputs.release_tag }}" "/tmp/$ZIP_NAME" --clobber --repo "${{ github.repository }}"
 
       - name: Upload COLMAP to release (Windows)
-        if: inputs.release_tag != '' && runner.os == 'Windows'
+        if: inputs.release_tag != '' && runner.os == 'Windows' && steps.clean.outcome == 'success'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -736,3 +789,10 @@ jobs:
             build/install/colmap/
           retention-days: 7
           if-no-files-found: error
+
+      - name: The bundle must be clean (Windows)
+        if: runner.os == 'Windows' && steps.clean.outcome != 'success'
+        shell: bash
+        run: |
+          echo "ERROR: see the step that keeps only what is needed. Do not use this build."
+          exit 1

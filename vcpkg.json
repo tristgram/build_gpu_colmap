@@ -4,12 +4,15 @@
     "description":  "Point cloud processing tools with COLMAP, GLOMAP, Ceres, and GPU support",
     "dependencies":  [
                          "eigen3",
+                         "boost-algorithm",
+                         "boost-heap",
                          "boost-program-options",
+                         "boost-property-map",
+                         "boost-property-tree",
                          "boost-graph",
                          "boost-system",
                          "boost-filesystem",
                          "boost-serialization",
-                         "freeimage",
                          "openimageio",
                          "glog",
                          "gflags",
@@ -17,8 +20,6 @@
                          "curl",
                          "openssl",
                          "glew",
-                         "cgal",
-                         "flann",
                          "gklib",
                          "metis",
                          "blas",
@@ -27,10 +28,6 @@
                              "name": "openblas",
                              "features": ["dynamic-arch"],
                              "platform": "!windows"
-                         },
-                         {
-                             "name": "suitesparse",
-                             "features": ["gpl"]
                          }
                      ],
     "features":  {

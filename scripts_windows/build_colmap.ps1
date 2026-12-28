@@ -137,13 +137,14 @@ try {
     $VcpkgToolchain = Join-Path $VcpkgRoot "scripts\buildsystems\vcpkg.cmake"
 
     # Set vcpkg manifest features based on CUDA and GUI
-    $VcpkgFeatures = "cgal"
+    $VcpkgFeatureList = @()
     if ($CudaEnabled -eq "ON") {
-        $VcpkgFeatures += ";cuda"
+        $VcpkgFeatureList += "cuda"
     }
     if ($GuiEnabled -eq "ON") {
-        $VcpkgFeatures += ";qt6"
+        $VcpkgFeatureList += "qt6"
     }
+    $VcpkgFeatures = $VcpkgFeatureList -join ";"
 
     cmake .. `
         -G Ninja `

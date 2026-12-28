@@ -341,9 +341,13 @@ if(BUILD_CERES)
         -DBUILD_TESTING=OFF
         -DBUILD_EXAMPLES=OFF
         -DBUILD_BENCHMARKS=OFF
-        # Use vcpkg's SuiteSparse config so Ceres links against the same targets as COLMAP
-        -DSuiteSparse_DIR=${VCPKG_INSTALLED_TRIPLET_DIR}/share/suitesparse
-        -DMETIS_DIR=${VCPKG_INSTALLED_TRIPLET_DIR}/share/metis
+        # Take Zero: no SuiteSparse (SPQR and parts of CHOLMOD are GPL). Sparse systems go
+        # to cuDSS on the graphics card, and to Eigen (with METIS) on the processor.
+        -DSUITESPARSE=OFF
+        -DEIGENSPARSE=ON
+        # No METIS_DIR: with it, Ceres would not install its FindMETIS.cmake, and COLMAP
+        # would then miss the METIS::METIS target that a Ceres without SuiteSparse asks for.
+        -DEIGENMETIS=ON
     )
 
     # Add CUDA support if enabled
@@ -370,11 +374,6 @@ if(BUILD_CERES)
         BINARY_DIR "${CMAKE_BINARY_DIR}/ceres"
         CMAKE_GENERATOR "${CMAKE_GENERATOR}"
         CMAKE_GENERATOR_PLATFORM "${CMAKE_GENERATOR_PLATFORM}"
-        # Patch Ceres to handle vcpkg ALIAS targets in FindSuiteSparse.cmake
-        # Required because vcpkg creates ALIAS targets and set_property fails on them
-        PATCH_COMMAND ${CMAKE_COMMAND}
-            -DCERES_SOURCE_DIR=${CMAKE_SOURCE_DIR}/third_party/ceres-solver
-            -P ${CMAKE_SOURCE_DIR}/cmake/patch_ceres_suitesparse.cmake
         CMAKE_ARGS ${CERES_CMAKE_ARGS}
         BUILD_COMMAND ${CMAKE_COMMAND} --build <BINARY_DIR> --config ${CMAKE_BUILD_TYPE}
         INSTALL_COMMAND ${CMAKE_COMMAND} --build <BINARY_DIR> --config ${CMAKE_BUILD_TYPE} --target install
@@ -432,6 +431,9 @@ if(BUILD_COLMAP)
         COMMAND ${CMAKE_COMMAND}
             -DCOLMAP_SOURCE_DIR=${CMAKE_SOURCE_DIR}/third_party/colmap
             -P ${CMAKE_SOURCE_DIR}/cmake/patch_colmap_caspar_uint.cmake
+        COMMAND ${CMAKE_COMMAND}
+            -DCOLMAP_SOURCE_DIR=${CMAKE_SOURCE_DIR}/third_party/colmap
+            -P ${CMAKE_SOURCE_DIR}/cmake/patch_colmap_clean.cmake
         CMAKE_ARGS
             -DCMAKE_TOOLCHAIN_FILE=${CMAKE_TOOLCHAIN_FILE}
             ${PROJECT_CUDA_CMAKE_ARGS}
@@ -447,6 +449,9 @@ if(BUILD_COLMAP)
             -DCMAKE_CUDA_RUNTIME_LIBRARY=Shared
             -DCMAKE_CUDA_FLAGS=${CUDA13_THRUST_FLAGS}
             -DGUI_ENABLED=${GUI_ENABLED}
+            # Take Zero: CGAL is GPL, LSD is AGPL; Intake uses neither.
+            -DCGAL_ENABLED=OFF
+            -DLSD_ENABLED=OFF
             -DTESTS_ENABLED=OFF
             -DX_VCPKG_APPLOCAL_DEPS_INSTALL=ON
             ${COLMAP_CASPAR_ARGS}
@@ -455,6 +460,15 @@ if(BUILD_COLMAP)
         INSTALL_COMMAND ${CMAKE_COMMAND} --build <BINARY_DIR> --config ${CMAKE_BUILD_TYPE} --target install
         BUILD_ALWAYS OFF
         DEPENDS ceres-solver-external
+    )
+
+    # Take Zero: stop before compiling when a part we may not hand on is linked.
+    ExternalProject_Add_Step(colmap-external check_clean
+        COMMAND ${CMAKE_COMMAND}
+            -DCOLMAP_BINARY_DIR=${CMAKE_BINARY_DIR}/colmap
+            -P ${CMAKE_SOURCE_DIR}/cmake/check_colmap_clean.cmake
+        DEPENDEES configure
+        DEPENDERS build
     )
 
     list(APPEND CMAKE_PREFIX_PATH "${BASE_INSTALL_DIR}/colmap")
