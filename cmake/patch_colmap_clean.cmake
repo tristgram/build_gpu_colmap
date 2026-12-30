@@ -5,8 +5,8 @@
 #   CHOLMOD       (GPL modules)     sparse_cholesky.{h,cc} replaced, link removed
 #   CGAL, LSD     (GPL, AGPL)       switched off by options in the main CMakeLists
 #
-# With SiftGPU out, this colmap.exe finds and matches picture features on the
-# processor only. Intake does not use it for that.
+# In place of SiftGPU, picture features are found and matched on the graphics
+# card with cusift, see patch_colmap_cusift.cmake.
 #
 # Every step stops the build when the text it expects is not there.
 #

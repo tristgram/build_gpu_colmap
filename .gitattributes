@@ -1,0 +1,2 @@
+# Applied with git apply: the line ends must stay as they are.
+patches/colmap-4.1.1-cusift.patch -text

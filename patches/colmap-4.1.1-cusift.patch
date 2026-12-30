@@ -1,0 +1,4179 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index da2f3797623873165095a2e7b29c7d95748474ff..012fe7d90beedb2cc176fd6935def62128917b2e 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -38,6 +38,7 @@ option(SIMD_ENABLED "Whether to enable SIMD optimizations" ON)
+ option(OPENMP_ENABLED "Whether to enable OpenMP parallelization" ON)
+ option(IPO_ENABLED "Whether to enable interprocedural optimization" ON)
+ option(CUDA_ENABLED "Whether to enable CUDA, if available" ON)
++option(CUSIFT_ENABLED "Whether to build cusift (CUDA SIFT; needs CUDA >= 11.2 with cuBLAS and CMake >= 3.17)" ON)
+ option(ONNX_ENABLED "Whether to enable ONNX, if available" ON)
+ option(GUI_ENABLED "Whether to enable the graphical UI" ON)
+ option(MVS_ENABLED "Whether to enable the Multi-View Stereo module" ON)
+@@ -448,6 +449,10 @@ if(CUDA_ENABLED)
+         list(APPEND COLMAP_EXPORT_LIBS colmap_mvs_cuda)
+     endif()
+ endif()
++if(CUSIFT_ENABLED)
++    # Third-party; CUDA only.
++    list(APPEND COLMAP_EXPORT_LIBS colmap_cusift)
++endif()
+ if(GPU_ENABLED)
+     list(APPEND COLMAP_EXPORT_LIBS
+          colmap_sift_gpu
+diff --git a/cmake/FindDependencies.cmake b/cmake/FindDependencies.cmake
+index e0cae43b6440a98ec8b567b40ab48cc745eaa46c..d38fc45603fe0245a4eace6671864d5853335d55 100644
+--- a/cmake/FindDependencies.cmake
++++ b/cmake/FindDependencies.cmake
+@@ -171,6 +171,7 @@ if(CUDA_ENABLED)
+ 
+             declare_imported_cuda_target(cudart ${CUDA_LIBRARIES})
+             declare_imported_cuda_target(curand ${CUDA_LIBRARIES})
++            declare_imported_cuda_target(cublas ${CUDA_LIBRARIES})
+ 
+             set(CUDAToolkit_VERSION "${CUDA_VERSION_STRING}")
+             set(CUDAToolkit_BIN_DIR "${CUDA_TOOLKIT_ROOT_DIR}/bin")
+@@ -279,6 +280,32 @@ else()
+     set(CUDA_ENABLED OFF)
+ endif()
+ 
++# cusift needs CUDA >= 11.2 (for its memory pool), cuBLAS (for its matcher) and
++# CMake >= 3.17. Otherwise it is disabled and the rest of COLMAP builds as
++# before. The legacy (CMake < 3.17) branch above still declares CUDA::cublas
++# for projects that use an installed COLMAP built with cusift.
++if(CUSIFT_ENABLED)
++    if(NOT CUDA_ENABLED)
++        message(STATUS "Disabling cusift (requires CUDA)")
++        set(CUSIFT_ENABLED OFF)
++    elseif(CMAKE_VERSION VERSION_LESS 3.17)
++        message(STATUS "Disabling cusift (requires CMake >= 3.17)")
++        set(CUSIFT_ENABLED OFF)
++    elseif(CUDAToolkit_VERSION VERSION_LESS "11.2")
++        message(STATUS "Disabling cusift (requires CUDA >= 11.2, found "
++                       "${CUDAToolkit_VERSION})")
++        set(CUSIFT_ENABLED OFF)
++    elseif(NOT TARGET CUDA::cublas)
++        message(STATUS "Disabling cusift (requires cuBLAS)")
++        set(CUSIFT_ENABLED OFF)
++    else()
++        message(STATUS "Enabling cusift")
++        list(APPEND COLMAP_COMPILE_DEFINITIONS COLMAP_CUSIFT_ENABLED)
++    endif()
++else()
++    message(STATUS "Disabling cusift")
++endif()
++
+ if(ONNX_ENABLED)
+     if(FETCH_ONNX)
+         include(FetchContent)
+diff --git a/cmake/colmap-config.cmake.in b/cmake/colmap-config.cmake.in
+index c03d7b30083a9ae156c74e56956e347e3281a8e2..f3c324706651d193ecb1fe771d25c68040183708 100644
+--- a/cmake/colmap-config.cmake.in
++++ b/cmake/colmap-config.cmake.in
+@@ -69,6 +69,7 @@ set(COLMAP_VERSION @COLMAP_VERSION@)
+ set(OPENMP_ENABLED @OPENMP_ENABLED@)
+ 
+ set(CUDA_ENABLED @CUDA_ENABLED@)
++set(CUSIFT_ENABLED @CUSIFT_ENABLED@)
+ set(CUDA_MIN_VERSION @CUDA_MIN_VERSION@)
+ 
+ set(ONNX_ENABLED @ONNX_ENABLED@)
+diff --git a/src/colmap/controllers/feature_matching_utils.cc b/src/colmap/controllers/feature_matching_utils.cc
+index b37106c91a63aeca3e4439fabe29a9510eeec702..c927c32bece6d6eab5779073da24a1550e267765 100644
+--- a/src/colmap/controllers/feature_matching_utils.cc
++++ b/src/colmap/controllers/feature_matching_utils.cc
+@@ -30,6 +30,7 @@
+ #include "colmap/controllers/feature_matching_utils.h"
+ 
+ #include "colmap/estimators/two_view_geometry.h"
++#include "colmap/feature/cusift_matcher.h"
+ #include "colmap/feature/sift.h"
+ #include "colmap/feature/utils.h"
+ #include "colmap/util/cuda.h"
+@@ -94,6 +95,9 @@ void FeatureMatcherWorker::Run() {
+   // of descriptors for any image over the whole database.
+   matching_options_.max_num_matches = std::min<int>(
+       matching_options_.max_num_matches, cache_->MaxNumKeypoints());
++  if (matching_options_.cusift) {
++    matching_options_.cusift->reserve_max_num_matches = true;
++  }
+ 
+   std::unique_ptr<FeatureMatcher> matcher =
+       FeatureMatcher::Create(matching_options_);
+diff --git a/src/colmap/controllers/option_manager.cc b/src/colmap/controllers/option_manager.cc
+index ddabf55e097582e2cd4ca66468e1356d03c03c79..ac9a7bde90228361829f131e2866637a55d57834 100644
+--- a/src/colmap/controllers/option_manager.cc
++++ b/src/colmap/controllers/option_manager.cc
+@@ -41,6 +41,8 @@
+ #include "colmap/estimators/gravity_refinement.h"
+ #include "colmap/estimators/two_view_geometry.h"
+ #include "colmap/feature/aliked.h"
++#include "colmap/feature/cusift.h"
++#include "colmap/feature/cusift_matcher.h"
+ #include "colmap/feature/sift.h"
+ #if defined(COLMAP_MVS_ENABLED)
+ #include "colmap/mvs/advancing_front_meshing.h"
+@@ -284,6 +286,9 @@ void OptionManager::AddFeatureExtractionOptions() {
+                    &feature_extraction->aliked->n16rot_model_path);
+   AddDefaultOption("AlikedExtraction.n32_model_path",
+                    &feature_extraction->aliked->n32_model_path);
++
++  AddDefaultOption("CusiftExtraction.num_octaves",
++                   &feature_extraction->cusift->num_octaves);
+ }
+ 
+ void OptionManager::AddFeatureMatchingOptions() {
+@@ -336,6 +341,13 @@ void OptionManager::AddFeatureMatchingOptions() {
+                    &feature_matching->aliked->lightglue.min_score);
+   AddDefaultOption("AlikedMatching.lightglue_model_path",
+                    &feature_matching->aliked->lightglue.model_path);
++
++  AddDefaultOption("CusiftMatching.cross_check_reverse_ratio",
++                   &feature_matching->cusift->cross_check_reverse_ratio);
++  AddDefaultEnumOption("CusiftMatching.distance_type",
++                       &feature_matching->cusift->distance_type,
++                       CusiftDistanceTypeToString,
++                       CusiftDistanceTypeFromString);
+ }
+ 
+ void OptionManager::AddTwoViewGeometryOptions() {
+diff --git a/src/colmap/feature/CMakeLists.txt b/src/colmap/feature/CMakeLists.txt
+index 56b44452de70a060e563c37c0f548c3bba6ac553..3680f6343808fa43aaafb4d5971a76d32e4bd43e 100644
+--- a/src/colmap/feature/CMakeLists.txt
++++ b/src/colmap/feature/CMakeLists.txt
+@@ -49,6 +49,8 @@ COLMAP_ADD_LIBRARY(
+     NAME colmap_feature
+     SRCS
+         aliked.h aliked.cc
++        cusift.h cusift.cc
++        cusift_matcher.h cusift_matcher.cc
+         extractor.h extractor.cc
+         index.h index.cc
+         matcher.h matcher.cc
+@@ -70,6 +72,11 @@ COLMAP_ADD_LIBRARY(
+         faiss
+ )
+ 
++if(CUSIFT_ENABLED)
++    # colmap_util_cuda for device selection (SetBestCudaDevice).
++    target_link_libraries(colmap_feature PRIVATE colmap_cusift colmap_util_cuda)
++endif()
++
+ if(GPU_ENABLED)
+     target_link_libraries(colmap_feature PRIVATE colmap_sift_gpu)
+     if(NOT GUI_ENABLED)
+diff --git a/src/colmap/feature/cusift.cc b/src/colmap/feature/cusift.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..5d62a77eef08e73ae30e61ebee1ad56917320082
+--- /dev/null
++++ b/src/colmap/feature/cusift.cc
+@@ -0,0 +1,347 @@
++// SPDX-License-Identifier: BSD-3-Clause
++
++#include "colmap/feature/cusift.h"
++
++#include "colmap/feature/sift.h"
++#include "colmap/feature/utils.h"
++#include "colmap/util/logging.h"
++#include "colmap/util/misc.h"
++#include "colmap/util/string.h"
++
++#ifdef COLMAP_CUSIFT_ENABLED
++#include "colmap/util/cuda.h"
++#endif
++
++#include <algorithm>
++#include <cmath>
++
++#ifdef COLMAP_CUSIFT_ENABLED
++#include <array>
++#include <exception>
++#include <string>
++#include <vector>
++
++// No <cuda_runtime.h> or cudautils.h here: every CUDA type stays inside
++// colmap_cusift (see cusift_device.h); device selection is COLMAP's.
++#include "cudaImage.h"
++#include "cudaSift.h"
++#include "cusift_device.h"
++#endif  // COLMAP_CUSIFT_ENABLED
++
++namespace colmap {
++namespace {
++
++// cusift's compile-time levels-per-octave (NUM_SCALES in cudaSiftD.h).
++constexpr int kCusiftOctaveResolution = 3;
++
++// floor(log2(min side)) of the first octave: the image is 2x-upsampled for
++// first_octave -1 and taken as is for 0, so each step of first_octave shifts
++// the count by one.
++int Log2MinSideAfterFirstOctave(const int width,
++                                const int height,
++                                const int first_octave) {
++  THROW_CHECK_GT(width, 0);
++  THROW_CHECK_GT(height, 0);
++  const int min_side = std::min(width, height);
++  return static_cast<int>(
++             std::floor(std::log2(static_cast<double>(min_side)))) -
++         first_octave;
++}
++
++#ifdef COLMAP_CUSIFT_ENABLED
++
++// Uploads a grey bitmap as the [0, 255] float image cusift's kernels take.
++// cusift scales by 1/255 in its first kernel, where COLMAP's VLFeat path
++// divides by 255 on the host; the two can differ in the last bit, which the
++// VLFeat parity tests tolerate. `host_buffer` backs the image's host side and
++// must outlive `image`.
++void UploadGreyBitmap(const Bitmap& bitmap,
++                      std::vector<float>* host_buffer,
++                      CudaImage* image) {
++  THROW_CHECK(bitmap.IsGrey());
++  const std::vector<uint8_t>& data_uint8 = bitmap.RowMajorData();
++  host_buffer->resize(data_uint8.size());
++  std::transform(data_uint8.begin(),
++                 data_uint8.end(),
++                 host_buffer->begin(),
++                 [](const uint8_t v) { return static_cast<float>(v); });
++  image->Allocate(bitmap.Width(),
++                  bitmap.Height(),
++                  iAlignUp(bitmap.Width(), 128),
++                  /*devMem=*/nullptr,
++                  /*hostMem=*/host_buffer->data());
++  image->Upload();
++}
++
++// The VLFeat CPU path's final step: cusift returns what
++// vl_sift_calc_keypoint_descriptor does.
++FeatureDescriptorsData NormalizeAndQuantize(
++    const SiftExtractionOptions::Normalization normalization,
++    FeatureDescriptorsFloatData* descriptors_float) {
++  if (normalization == SiftExtractionOptions::Normalization::L2) {
++    L2NormalizeFeatureDescriptors(descriptors_float);
++  } else if (normalization == SiftExtractionOptions::Normalization::L1_ROOT) {
++    L1RootNormalizeFeatureDescriptors(descriptors_float);
++  } else {
++    LOG(FATAL_THROW) << "Normalization type not supported";
++  }
++  return FeatureDescriptorsToUnsignedByte(*descriptors_float);
++}
++
++class CusiftFeatureExtractor : public FeatureExtractor {
++ public:
++  // `device` is the GPU the calling thread is bound to; Extract binds its
++  // calling thread to it again (SiftScratch, the pool and the constant bank
++  // are per device).
++  CusiftFeatureExtractor(const FeatureExtractionOptions& options,
++                         const int device)
++      : options_(options), device_(device) {
++    // options_.Check() dispatches on options.type, so options typed SIFT
++    // would skip cusift's own checks; they run here whatever the type.
++    THROW_CHECK(options_.Check() &&
++                THROW_CHECK_NOTNULL(options_.cusift)->Check() &&
++                CheckCusiftSiftOptions(*THROW_CHECK_NOTNULL(options_.sift)))
++        << "invalid options for the cusift extractor; the reason is logged "
++           "above";
++  }
++
++  // Frees the scratch, then returns the memory cusift's pool holds but no
++  // longer uses to the driver, so GPU stages that run after extraction can
++  // have it. Both act on the extractor's device, whatever the calling thread's.
++  ~CusiftFeatureExtractor() override {
++    scratch_.Release();
++    cusift::ReleaseUnusedMemoryOnDevice(device_);
++  }
++
++  static std::unique_ptr<FeatureExtractor> Create(
++      const FeatureExtractionOptions& options) {
++    BindCusiftDevice(options.gpu_index);
++    return std::make_unique<CusiftFeatureExtractor>(options,
++                                                    cusift::CurrentDevice());
++  }
++
++  // Any exception fails this image only, as with SiftGPU: the controller skips
++  // it and goes on. An exception would end the worker thread, and the
++  // extraction controller would then wait for it forever. Running out of GPU
++  // (or pinned host) memory also returns the pool memory it no longer uses.
++  bool Extract(const Bitmap& bitmap,
++               FeatureKeypoints* keypoints,
++               FeatureDescriptors* descriptors) override {
++    THROW_CHECK_NOTNULL(keypoints);
++    try {
++      SetBestCudaDevice(device_);
++      return ExtractOrThrow(bitmap, keypoints, descriptors);
++    } catch (const cusift::OutOfMemoryError& error) {
++      LOG(WARNING) << "cusift ran out of memory on a " << bitmap.Width()
++                   << " x " << bitmap.Height()
++                   << " image; skipping it: " << error.what();
++      cusift::ReleaseUnusedMemory();
++      return false;
++    } catch (const std::exception& error) {
++      LOG(ERROR) << "cusift failed on a " << bitmap.Width() << " x "
++                 << bitmap.Height() << " image; skipping it: " << error.what();
++      return false;
++    }
++  }
++
++ private:
++  bool ExtractOrThrow(const Bitmap& bitmap,
++                      FeatureKeypoints* keypoints,
++                      FeatureDescriptors* descriptors) {
++    std::vector<float> host_buffer;
++    CudaImage image;
++    UploadGreyBitmap(bitmap, &host_buffer, &image);
++
++    // Absolute coordinates without the +0.5 offset, orientation in VLFeat's
++    // convention, descriptors normalized and in UBC layout.
++    x_.clear();
++    y_.clear();
++    sigma_.clear();
++    orientation_.clear();
++    descriptors_.clear();
++    ExtractSiftFullVLFeat(
++        scratch_,
++        image,
++        CusiftEffectiveNumOctaves(*THROW_CHECK_NOTNULL(options_.cusift),
++                                  bitmap.Width(),
++                                  bitmap.Height(),
++                                  options_.sift->first_octave),
++        options_.sift->peak_threshold,
++        options_.sift->edge_threshold,
++        options_.sift->max_num_orientations,
++        options_.sift->first_octave,
++        options_.sift->max_num_features,
++        /*computeDescriptors=*/descriptors != nullptr,
++        x_,
++        y_,
++        sigma_,
++        orientation_,
++        descriptors_);
++
++    const size_t num_features = x_.size();
++
++    // +0.5 pixel-centre offset and VLFeat-convention orientation, as the
++    // VLFeat CPU backend stores them. SiftGPU stores a mirrored orientation
++    // (SiftGPUFeatureExtractor); cusift deliberately follows VLFeat.
++    keypoints->resize(num_features);
++    for (size_t i = 0; i < num_features; ++i) {
++      (*keypoints)[i] = FeatureKeypoint(
++          x_[i] + 0.5f, y_[i] + 0.5f, sigma_[i], orientation_[i]);
++    }
++
++    if (descriptors != nullptr) {
++      FeatureDescriptorsFloatData descriptors_float(num_features,
++                                                    kSiftDescriptorDim);
++      for (size_t i = 0; i < num_features; ++i) {
++        descriptors_float.row(i) = Eigen::Map<const Eigen::RowVectorXf>(
++            descriptors_[i].data(), kSiftDescriptorDim);
++      }
++
++      // Already in UBC order: no TransformVLFeatToUBCFeatureDescriptors.
++      descriptors->data = NormalizeAndQuantize(options_.sift->normalization,
++                                               &descriptors_float);
++      descriptors->type = FeatureExtractorType::SIFT;
++    }
++
++    return true;
++  }
++
++  const FeatureExtractionOptions options_;
++  const int device_;
++  // Kernel I/O buffers reused across images; freed in the destructor.
++  SiftScratch scratch_;
++
++  // Reused across images to avoid reallocating per call.
++  std::vector<float> x_;
++  std::vector<float> y_;
++  std::vector<float> sigma_;
++  std::vector<float> orientation_;
++  std::vector<std::array<float, kSiftDescriptorDim>> descriptors_;
++};
++
++#endif  // COLMAP_CUSIFT_ENABLED
++
++}  // namespace
++
++int CusiftNumOctaves(const int width,
++                     const int height,
++                     const int first_octave) {
++  return std::max(Log2MinSideAfterFirstOctave(width, height, first_octave) - 3,
++                  1);
++}
++
++int CusiftEffectiveNumOctaves(const CusiftExtractionOptions& options,
++                              const int width,
++                              const int height,
++                              const int first_octave) {
++  const int num_octaves = options.num_octaves > 0
++                              ? options.num_octaves
++                              : CusiftNumOctaves(width, height, first_octave);
++  // Each octave halves the previous one, so after this many the pyramid would
++  // drop below one pixel. VLFeat's later octaves are simply empty.
++  const int max_num_octaves =
++      Log2MinSideAfterFirstOctave(width, height, first_octave) + 1;
++  return std::min(num_octaves, max_num_octaves);
++}
++
++void ClearUnsupportedCusiftSiftOptions(SiftExtractionOptions* sift) {
++  THROW_CHECK_NOTNULL(sift);
++  const SiftExtractionOptions defaults;
++  sift->estimate_affine_shape = false;
++  sift->domain_size_pooling = false;
++  sift->upright = false;
++  sift->darkness_adaptivity = false;
++  sift->force_covariant_extractor = false;
++  if (sift->first_octave != 0 && sift->first_octave != -1) {
++    sift->first_octave = defaults.first_octave;
++  }
++  sift->octave_resolution = kCusiftOctaveResolution;
++  sift->num_octaves = defaults.num_octaves;
++}
++
++bool CusiftExtractionOptions::Check() const {
++  CHECK_OPTION(num_octaves == -1 || num_octaves >= 1);
++  return true;
++}
++
++std::string CusiftUnsupportedSiftOption(const SiftExtractionOptions& sift) {
++  if (sift.estimate_affine_shape) {
++    return "sift.estimate_affine_shape: cusift does not implement affine shape "
++           "estimation";
++  }
++  if (sift.domain_size_pooling) {
++    return "sift.domain_size_pooling: cusift does not implement domain-size "
++           "pooling";
++  }
++  if (sift.upright) {
++    return "sift.upright: cusift does not implement upright features";
++  }
++  if (sift.darkness_adaptivity) {
++    return "sift.darkness_adaptivity: cusift does not implement darkness "
++           "adaptivity";
++  }
++  if (sift.force_covariant_extractor) {
++    return "sift.force_covariant_extractor: cusift is not a covariant "
++           "extractor";
++  }
++  // VLFeat's o_min. cusift implements the 2x-upsampled extra octave (-1),
++  // which is COLMAP's default, and the plain first octave (0); nothing else.
++  if (sift.first_octave != 0 && sift.first_octave != -1) {
++    return StringPrintf("sift.first_octave: cusift supports 0 or -1, got %d",
++                        sift.first_octave);
++  }
++  if (sift.octave_resolution != kCusiftOctaveResolution) {
++    return StringPrintf(
++        "sift.octave_resolution: cusift's levels per octave are fixed at %d, "
++        "got %d",
++        kCusiftOctaveResolution,
++        sift.octave_resolution);
++  }
++  // cusift's octave count is CusiftExtractionOptions::num_octaves; a changed
++  // SiftExtraction.num_octaves would otherwise be ignored without notice.
++  const int default_num_octaves = SiftExtractionOptions().num_octaves;
++  if (sift.num_octaves != default_num_octaves) {
++    return StringPrintf(
++        "sift.num_octaves: cusift ignores it (default %d, got %d); set "
++        "cusift.num_octaves instead",
++        default_num_octaves,
++        sift.num_octaves);
++  }
++  return "";
++}
++
++bool CheckCusiftSiftOptions(const SiftExtractionOptions& sift) {
++  const std::string unsupported = CusiftUnsupportedSiftOption(sift);
++  if (!unsupported.empty()) {
++    LOG(ERROR) << unsupported;
++    return false;
++  }
++  return true;
++}
++
++void BindCusiftDevice(const std::string& gpu_index) {
++#ifdef COLMAP_CUSIFT_ENABLED
++  const std::vector<int> gpu_indices = CSVToVector<int>(gpu_index);
++  THROW_CHECK_EQ(gpu_indices.size(), 1) << "cusift can only run on one GPU";
++  SetBestCudaDevice(gpu_indices[0]);
++  cusift::InitMemoryPool();
++#else
++  (void)gpu_index;
++  LOG(FATAL_THROW) << "COLMAP was built without cusift (CUSIFT_ENABLED, which "
++                      "needs CUDA >= 11.2)";
++#endif  // COLMAP_CUSIFT_ENABLED
++}
++
++std::unique_ptr<FeatureExtractor> CreateCusiftFeatureExtractor(
++    const FeatureExtractionOptions& options) {
++#ifdef COLMAP_CUSIFT_ENABLED
++  LOG(INFO) << "Creating cusift GPU feature extractor";
++  return CusiftFeatureExtractor::Create(options);
++#else
++  LOG(ERROR) << "COLMAP was built without cusift (CUSIFT_ENABLED, which needs "
++                "CUDA >= 11.2)";
++  return nullptr;
++#endif  // COLMAP_CUSIFT_ENABLED
++}
++
++}  // namespace colmap
+diff --git a/src/colmap/feature/cusift.h b/src/colmap/feature/cusift.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..316f96fda253803cc3433555a67e80ff0bde99ff
+--- /dev/null
++++ b/src/colmap/feature/cusift.h
+@@ -0,0 +1,69 @@
++// SPDX-License-Identifier: BSD-3-Clause
++
++#pragma once
++
++#include "colmap/feature/extractor.h"
++
++#include <memory>
++#include <string>
++
++namespace colmap {
++
++struct CusiftExtractionOptions {
++  // Number of octaves. A positive value builds that many, or fewer if the
++  // pyramid would halve below 1 px; the default is the CPU backend's
++  // (SiftExtractionOptions::num_octaves), so cusift builds VLFeat's pyramid.
++  // -1 picks it as COLMAP's SiftGPU backend does (see CusiftNumOctaves).
++  // SiftExtractionOptions::num_octaves, which the CPU backend uses, must stay
++  // at its default under cusift.
++  int num_octaves = 4;
++
++  bool Check() const;
++};
++
++// Whether cusift supports these SIFT options: no affine shape, domain-size
++// pooling, upright features, darkness adaptivity or covariant extractor;
++// first_octave 0 or -1; octave_resolution 3; num_octaves at its default
++// (CusiftExtractionOptions::num_octaves sets cusift's). Logs the reason if not.
++bool CheckCusiftSiftOptions(const SiftExtractionOptions& sift);
++
++// The first SIFT option cusift does not support, as a message that names it
++// (for example "sift.upright: ..."); empty if CheckCusiftSiftOptions passes.
++std::string CusiftUnsupportedSiftOption(const SiftExtractionOptions& sift);
++
++// Resets every SIFT option cusift does not support (see
++// CheckCusiftSiftOptions) to its SIFT default, so that CheckCusiftSiftOptions
++// passes. Leaves the supported options, first_octave 0 among them, unchanged.
++void ClearUnsupportedCusiftSiftOptions(SiftExtractionOptions* sift);
++
++// CUDA SIFT extractor replicating COLMAP's VLFeat CPU backend, configured by
++// options.sift. Its descriptors are tagged FeatureExtractorType::SIFT, so the
++// SIFT matchers and databases use them unchanged. Returns nullptr if COLMAP was
++// built without cusift (CUSIFT_ENABLED, which needs CUDA >= 11.2).
++//
++// The extractor is bound to the GPU named by options.gpu_index, which Create
++// makes the calling thread's current device (BindCusiftDevice); Extract binds
++// its calling thread to that GPU again. Use one extractor from one thread at a
++// time; it may be destroyed on any thread.
++std::unique_ptr<FeatureExtractor> CreateCusiftFeatureExtractor(
++    const FeatureExtractionOptions& options);
++
++// Binds the calling thread to the single GPU named by `gpu_index` (-1: the
++// best device, as SetBestCudaDevice) and initialises cusift's memory pool on
++// it. Throws without cusift, without a device, or if `gpu_index` names more
++// than one GPU.
++void BindCusiftDevice(const std::string& gpu_index);
++
++// Octave count as SiftGPU builds it under COLMAP, which passes it no count:
++// floor(log2(min(width, height))) - 3 after first_octave's upsampling, at
++// least 1 (PyramidCU::ResizePyramid).
++int CusiftNumOctaves(int width, int height, int first_octave);
++
++// options.num_octaves if positive, else CusiftNumOctaves(...); either clamped
++// so that the smallest octave is at least one pixel wide and high.
++int CusiftEffectiveNumOctaves(const CusiftExtractionOptions& options,
++                              int width,
++                              int height,
++                              int first_octave);
++
++}  // namespace colmap
+diff --git a/src/colmap/feature/cusift_matcher.cc b/src/colmap/feature/cusift_matcher.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..a95b9a8d14bf61ecf64c4299eb08d6bf16b7084d
+--- /dev/null
++++ b/src/colmap/feature/cusift_matcher.cc
+@@ -0,0 +1,191 @@
++// SPDX-License-Identifier: BSD-3-Clause
++
++#include "colmap/feature/cusift_matcher.h"
++
++#include "colmap/feature/cusift.h"
++#include "colmap/feature/sift.h"
++#include "colmap/util/logging.h"
++
++#ifdef COLMAP_CUSIFT_ENABLED
++#include "colmap/util/cuda.h"
++#endif
++
++#include <algorithm>
++#include <limits>
++#include <vector>
++
++#ifdef COLMAP_CUSIFT_ENABLED
++// No CUDA headers: colmap_feature takes no CUDA runtime dependency.
++#include "cusift_device.h"
++#include "matcher_gemm.h"
++#endif  // COLMAP_CUSIFT_ENABLED
++
++namespace colmap {
++namespace {
++
++#ifdef COLMAP_CUSIFT_ENABLED
++
++// COLMAP's one-way SIFT acceptance (sift.h), applied to the GEMM's top-2
++// reduction keys of one query descriptor.
++struct GemmTop2Acceptance {
++  SiftMatchAcceptance sift;
++  bool angular = true;
++
++  bool Accepts(const GemmTop2& top2, const int k) const {
++    if (angular) {
++      // The brute-force reference seeds the runner-up at dot 0, so a missing
++      // or non-positive runner-up counts as dot 0.
++      return sift.AcceptsAngular(top2.best[k], std::max(top2.second[k], 0.0f));
++    }
++    // A missing runner-up is at FLT_MAX, as in the index matcher.
++    constexpr float kMissing = std::numeric_limits<float>::max();
++    const float second_sq_dist =
++        top2.second[k] == -kMissing
++            ? kMissing
++            : SqDistanceFromGemmKey(top2.sqNorm[k], top2.second[k]);
++    return sift.AcceptsL2(SqDistanceFromGemmKey(top2.sqNorm[k], top2.best[k]),
++                          second_sq_dist);
++  }
++};
++
++// Uploads COLMAP's row-major uint8 descriptors as they are, without per-row
++// normalization: the reference (FindBestMatchesOneWayBruteForce) ranks on the
++// raw inner product with a fixed 512^2 norm, and normalizing would re-rank
++// near-ties.
++
++class CusiftFeatureMatcher : public FeatureMatcher {
++ public:
++  // `device` is the GPU Create bound; Match binds its calling thread to it
++  // again (the cuBLAS handle and the device buffers live there).
++  CusiftFeatureMatcher(const FeatureMatchingOptions& options, const int device)
++      : options_(options),
++        device_(device),
++        acceptance_(CheckedAcceptance(options)) {}
++
++  static std::unique_ptr<FeatureMatcher> Create(
++      const FeatureMatchingOptions& options) {
++    BindCusiftDevice(options.gpu_index);
++    auto matcher = std::make_unique<CusiftFeatureMatcher>(
++        options, cusift::CurrentDevice());
++    // Size the device buffers once when the worker has clamped
++    // max_num_matches to the largest keypoint count
++    // (feature_matching_utils.cc): growing them later calls cudaFree, which
++    // synchronises the whole device.
++    if (options.cusift->reserve_max_num_matches) {
++      matcher->gemm_.Reserve(options.max_num_matches);
++    }
++    return matcher;
++  }
++
++  void Match(const Image& image1,
++             const Image& image2,
++             FeatureMatches* matches) override {
++    THROW_CHECK_NOTNULL(matches);
++    THROW_CHECK_NOTNULL(image1.descriptors);
++    THROW_CHECK_NOTNULL(image2.descriptors);
++    THROW_CHECK_EQ(image1.descriptors->type, FeatureExtractorType::SIFT);
++    THROW_CHECK_EQ(image2.descriptors->type, FeatureExtractorType::SIFT);
++    // The upload reads 128 bytes per row.
++    THROW_CHECK_EQ(image1.descriptors->data.cols(), kSiftDescriptorDim);
++    THROW_CHECK_EQ(image2.descriptors->data.cols(), kSiftDescriptorDim);
++
++    SetBestCudaDevice(device_);
++    matches->clear();
++    const int n1 = static_cast<int>(image1.descriptors->data.rows());
++    const int n2 = static_cast<int>(image2.descriptors->data.rows());
++    if (n1 == 0 || n2 == 0) {
++      return;
++    }
++
++    gemm_.Top2(image1.descriptors->data.data(),
++               n1,
++               image2.descriptors->data.data(),
++               n2,
++               acceptance_.angular ? kGemmDistanceAngular : kGemmDistanceL2,
++               options_.sift->cross_check,
++               rows_,
++               cols_);
++    AcceptMatches(matches);
++  }
++
++  void MatchGuided(double /*max_error*/,
++                   const Image& /*image1*/,
++                   const Image& /*image2*/,
++                   TwoViewGeometry* /*two_view_geometry*/) override {
++    LOG(FATAL_THROW) << "Guided matching not supported for CUSIFT_GEMM.";
++  }
++
++ private:
++  static GemmTop2Acceptance CheckedAcceptance(
++      const FeatureMatchingOptions& options) {
++    // Includes use_gpu and guided_matching, for callers that skip Check().
++    THROW_CHECK(options.Check())
++        << "invalid options for the cusift matcher; the reason is logged above";
++    return {{static_cast<float>(options.sift->max_ratio),
++             static_cast<float>(options.sift->max_distance)},
++            options.cusift->distance_type == CusiftDistanceType::ANGULAR};
++  }
++
++  // Keeps each image1 descriptor's best candidate that passes the one-way test
++  // and, with cross_check, is the best of its candidate in turn (and, with
++  // cross_check_reverse_ratio, passes the one-way test in that direction too).
++  // Stops after max_num_matches in image1 order, as SiftGPU does
++  // (SiftMatchCU::GetBestMatch).
++  void AcceptMatches(FeatureMatches* matches) const {
++    const bool cross_check = options_.sift->cross_check;
++    const bool reverse_test = options_.cusift->cross_check_reverse_ratio;
++    const size_t max_num_matches =
++        static_cast<size_t>(options_.max_num_matches);
++    for (int i = 0; i < static_cast<int>(rows_.bestIdx.size()) &&
++                    matches->size() < max_num_matches;
++         ++i) {
++      const int j = rows_.bestIdx[i];
++      if (j < 0 || !acceptance_.Accepts(rows_, i)) {
++        continue;
++      }
++      if (cross_check && (cols_.bestIdx[j] != i ||
++                          (reverse_test && !acceptance_.Accepts(cols_, j)))) {
++        continue;
++      }
++      matches->emplace_back(static_cast<point2D_t>(i),
++                            static_cast<point2D_t>(j));
++    }
++  }
++
++  const FeatureMatchingOptions options_;
++  const int device_;
++  const GemmTop2Acceptance acceptance_;
++  // cuBLAS handle and device buffers, freed when the matcher is destroyed.
++  GemmMatcher gemm_;
++  // Top-2 results of the last pair, kept to reuse their allocations.
++  GemmTop2 rows_;
++  GemmTop2 cols_;
++};
++
++#endif  // COLMAP_CUSIFT_ENABLED
++
++}  // namespace
++
++bool CusiftMatchingOptions::Check() const {
++  CHECK_OPTION(distance_type == CusiftDistanceType::L2 ||
++               distance_type == CusiftDistanceType::ANGULAR);
++  return true;
++}
++
++float SqDistanceFromGemmKey(const float sq_norm, const float key) {
++  return std::max(0.0f, sq_norm - key);
++}
++
++std::unique_ptr<FeatureMatcher> CreateCusiftFeatureMatcher(
++    const FeatureMatchingOptions& options) {
++#ifdef COLMAP_CUSIFT_ENABLED
++  LOG(INFO) << "Creating cusift GEMM feature matcher";
++  return CusiftFeatureMatcher::Create(options);
++#else
++  LOG(ERROR) << "COLMAP was built without cusift (CUSIFT_ENABLED, which needs "
++                "CUDA >= 11.2)";
++  return nullptr;
++#endif  // COLMAP_CUSIFT_ENABLED
++}
++
++}  // namespace colmap
+diff --git a/src/colmap/feature/cusift_matcher.h b/src/colmap/feature/cusift_matcher.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..fcd10b4a0f6bc00607df1e91c83d967f0f316260
+--- /dev/null
++++ b/src/colmap/feature/cusift_matcher.h
+@@ -0,0 +1,64 @@
++// SPDX-License-Identifier: BSD-3-Clause
++
++#pragma once
++
++#include "colmap/feature/matcher.h"
++#include "colmap/util/enum_utils.h"
++
++#include <memory>
++
++namespace colmap {
++
++// Metric of the matcher: it picks the winning candidate and sets the space of
++// the ratio test and of sift.max_distance. L2: ranks candidates on true
++// distance, ratio of unit-vector L2 distances, max_distance in unit-vector L2,
++// as COLMAP's index-based SIFT matcher. ANGULAR: ranks on the raw inner
++// product, ratio of angles, max_distance in radians, as COLMAP's brute-force
++// SIFT matcher and SiftGPU. The two can pick different winners when
++// descriptor norms differ.
++MAKE_ENUM_CLASS_OVERLOAD_STREAM(CusiftDistanceType, 0, L2, ANGULAR);
++
++// Options for FeatureMatcherType::CUSIFT_GEMM beyond FeatureMatchingOptions::
++// sift, whose max_ratio, max_distance and cross_check it uses.
++struct CusiftMatchingOptions {
++  // With sift.cross_check, also apply the ratio test in the reverse direction,
++  // as both of COLMAP's SIFT matchers do. Disabled, cross-checking requires
++  // only mutual best matches.
++  bool cross_check_reverse_ratio = true;
++
++  // L2, the default, applies the ratio test of COLMAP's default CPU matcher
++  // (FindBestMatchesIndex) with exact instead of approximate search. ANGULAR
++  // is what COLMAP's exact brute-force matcher does
++  // (FindBestMatchesOneWayBruteForce).
++  CusiftDistanceType distance_type = CusiftDistanceType::L2;
++
++  // Set by COLMAP's matching workers after clamping max_num_matches to the
++  // database's largest keypoint count: Create then sizes the device buffers
++  // for that many descriptors upfront. Otherwise they grow to each pair.
++  bool reserve_max_num_matches = false;
++
++  bool Check() const;
++};
++
++// |q - c|^2 from |q|^2 and the GEMM matcher's L2 reduction key 2 q.c - |c|^2.
++// Exact for uint8 descriptors; clamped at 0, as FAISS does, in case
++// reduced-precision math rounds it below 0.
++float SqDistanceFromGemmKey(float sq_norm, float key);
++
++// CUDA (cuBLAS SGEMM) brute-force matcher for FeatureExtractorType::SIFT
++// descriptors. By default (distance_type L2), candidates are ranked and
++// accepted on L2 distance, as COLMAP's default CPU matcher does. With ANGULAR,
++// they are ranked on the raw inner product with COLMAP's fixed 512^2
++// descriptor norm, as COLMAP's brute-force matcher and SiftGPU do.
++// max_num_matches keeps the first matches in image1 keypoint order, as SiftGPU
++// does. Guided matching is not supported. Returns nullptr if COLMAP was built
++// without cusift (CUSIFT_ENABLED, which needs CUDA >= 11.2).
++//
++// The matcher is bound to the GPU named by options.gpu_index, which Create
++// makes the calling thread's current device (BindCusiftDevice); Match binds
++// its calling thread to that GPU again. Use one matcher from one thread at a
++// time, as COLMAP's controllers do.
++std::unique_ptr<FeatureMatcher> CreateCusiftFeatureMatcher(
++    const FeatureMatchingOptions& options);
++
++}  // namespace colmap
+diff --git a/src/colmap/feature/extractor.cc b/src/colmap/feature/extractor.cc
+index f6326c3e4a6a5244addb540c53518572ddcb6352..5382cc2b06d2ccd0c8ff2811167de0a065f7c265 100644
+--- a/src/colmap/feature/extractor.cc
++++ b/src/colmap/feature/extractor.cc
+@@ -30,6 +30,7 @@
+ #include "colmap/feature/extractor.h"
+ 
+ #include "colmap/feature/aliked.h"
++#include "colmap/feature/cusift.h"
+ #include "colmap/feature/sift.h"
+ #include "colmap/util/misc.h"
+ 
+@@ -46,7 +47,8 @@ void ThrowUnknownFeatureExtractorType(FeatureExtractorType type) {
+ 
+ FeatureExtractionTypeOptions::FeatureExtractionTypeOptions()
+     : sift(std::make_shared<SiftExtractionOptions>()),
+-      aliked(std::make_shared<AlikedExtractionOptions>()) {}
++      aliked(std::make_shared<AlikedExtractionOptions>()),
++      cusift(std::make_shared<CusiftExtractionOptions>()) {}
+ 
+ FeatureExtractionTypeOptions::FeatureExtractionTypeOptions(
+     const FeatureExtractionTypeOptions& other) {
+@@ -56,6 +58,9 @@ FeatureExtractionTypeOptions::FeatureExtractionTypeOptions(
+   if (other.aliked) {
+     aliked = std::make_shared<AlikedExtractionOptions>(*other.aliked);
+   }
++  if (other.cusift) {
++    cusift = std::make_shared<CusiftExtractionOptions>(*other.cusift);
++  }
+ }
+ 
+ FeatureExtractionTypeOptions& FeatureExtractionTypeOptions::operator=(
+@@ -73,6 +78,11 @@ FeatureExtractionTypeOptions& FeatureExtractionTypeOptions::operator=(
+   } else {
+     aliked.reset();
+   }
++  if (other.cusift) {
++    cusift = std::make_shared<CusiftExtractionOptions>(*other.cusift);
++  } else {
++    cusift.reset();
++  }
+   return *this;
+ }
+ 
+@@ -82,6 +92,7 @@ FeatureExtractionOptions::FeatureExtractionOptions(FeatureExtractorType type)
+ bool FeatureExtractionOptions::RequiresRGB() const {
+   switch (type) {
+     case FeatureExtractorType::SIFT:
++    case FeatureExtractorType::CUSIFT:
+       return false;
+     case FeatureExtractorType::ALIKED_N16ROT:
+     case FeatureExtractorType::ALIKED_N32:
+@@ -106,6 +117,7 @@ bool FeatureExtractionOptions::RequiresOpenGL() const {
+       return use_gpu;
+ #endif
+     }
++    case FeatureExtractorType::CUSIFT:  // CUDA only, no OpenGL path.
+     case FeatureExtractorType::ALIKED_N16ROT:
+     case FeatureExtractorType::ALIKED_N32:
+       return false;
+@@ -121,6 +133,7 @@ int FeatureExtractionOptions::EffMaxImageSize() const {
+   } else {
+     switch (type) {
+       case FeatureExtractorType::SIFT:
++      case FeatureExtractorType::CUSIFT:
+         return 3200;
+       case FeatureExtractorType::ALIKED_N16ROT:
+       case FeatureExtractorType::ALIKED_N32:
+@@ -145,6 +158,22 @@ bool FeatureExtractionOptions::Check() const {
+   switch (type) {
+     case FeatureExtractorType::SIFT:
+       return THROW_CHECK_NOTNULL(sift)->Check();
++    case FeatureExtractorType::CUSIFT:
++#if !defined(COLMAP_CUSIFT_ENABLED)
++      LOG(ERROR) << "COLMAP was built without cusift (CUSIFT_ENABLED, which "
++                    "needs CUDA >= 11.2).";
++      return false;
++#else
++      // No CPU implementation to fall back to.
++      if (!use_gpu) {
++        LOG(ERROR) << "cusift feature extraction requires GPU. Consider "
++                      "setting the feature extractor type to SIFT.";
++        return false;
++      }
++      return THROW_CHECK_NOTNULL(sift)->Check() &&
++             THROW_CHECK_NOTNULL(cusift)->Check() &&
++             CheckCusiftSiftOptions(*sift);
++#endif
+     case FeatureExtractorType::ALIKED_N16ROT:
+     case FeatureExtractorType::ALIKED_N32:
+       return THROW_CHECK_NOTNULL(aliked)->Check();
+@@ -159,6 +188,8 @@ std::unique_ptr<FeatureExtractor> FeatureExtractor::Create(
+   switch (options.type) {
+     case FeatureExtractorType::SIFT:
+       return CreateSiftFeatureExtractor(options);
++    case FeatureExtractorType::CUSIFT:
++      return CreateCusiftFeatureExtractor(options);
+     case FeatureExtractorType::ALIKED_N16ROT:
+     case FeatureExtractorType::ALIKED_N32:
+       return CreateAlikedFeatureExtractor(options);
+diff --git a/src/colmap/feature/extractor.h b/src/colmap/feature/extractor.h
+index dc1a50328cd6405950a5dcf5a2eef146d6625d25..dc5e8748af06c06c85b04047a4b24e0bb5645233 100644
+--- a/src/colmap/feature/extractor.h
++++ b/src/colmap/feature/extractor.h
+@@ -39,12 +39,14 @@ namespace colmap {
+ 
+ struct SiftExtractionOptions;
+ struct AlikedExtractionOptions;
++struct CusiftExtractionOptions;
+ 
+ struct FeatureExtractionTypeOptions {
+   explicit FeatureExtractionTypeOptions();
+ 
+   std::shared_ptr<SiftExtractionOptions> sift;
+   std::shared_ptr<AlikedExtractionOptions> aliked;
++  std::shared_ptr<CusiftExtractionOptions> cusift;
+ 
+   FeatureExtractionTypeOptions(const FeatureExtractionTypeOptions& other);
+   FeatureExtractionTypeOptions& operator=(
+diff --git a/src/colmap/feature/matcher.cc b/src/colmap/feature/matcher.cc
+index 6b6d63b961dc2104bb6c98d1ddfd5c4e9eaf291a..f5fdcdcb99b1e4a0e3b23da83baa1024a18b5897 100644
+--- a/src/colmap/feature/matcher.cc
++++ b/src/colmap/feature/matcher.cc
+@@ -30,6 +30,7 @@
+ #include "colmap/feature/matcher.h"
+ 
+ #include "colmap/feature/aliked.h"
++#include "colmap/feature/cusift_matcher.h"
+ #include "colmap/feature/onnx_matchers.h"
+ #include "colmap/feature/sift.h"
+ #include "colmap/util/misc.h"
+@@ -47,7 +48,8 @@ void ThrowUnknownFeatureMatcherType(FeatureMatcherType type) {
+ 
+ FeatureMatchingTypeOptions::FeatureMatchingTypeOptions()
+     : sift(std::make_shared<SiftMatchingOptions>()),
+-      aliked(std::make_shared<AlikedMatchingOptions>()) {}
++      aliked(std::make_shared<AlikedMatchingOptions>()),
++      cusift(std::make_shared<CusiftMatchingOptions>()) {}
+ 
+ FeatureMatchingTypeOptions::FeatureMatchingTypeOptions(
+     const FeatureMatchingTypeOptions& other) {
+@@ -57,6 +59,9 @@ FeatureMatchingTypeOptions::FeatureMatchingTypeOptions(
+   if (other.aliked) {
+     aliked = std::make_shared<AlikedMatchingOptions>(*other.aliked);
+   }
++  if (other.cusift) {
++    cusift = std::make_shared<CusiftMatchingOptions>(*other.cusift);
++  }
+ }
+ 
+ FeatureMatchingTypeOptions& FeatureMatchingTypeOptions::operator=(
+@@ -74,6 +79,11 @@ FeatureMatchingTypeOptions& FeatureMatchingTypeOptions::operator=(
+   } else {
+     aliked.reset();
+   }
++  if (other.cusift) {
++    cusift = std::make_shared<CusiftMatchingOptions>(*other.cusift);
++  } else {
++    cusift.reset();
++  }
+   return *this;
+ }
+ 
+@@ -92,6 +102,7 @@ bool FeatureMatchingOptions::RequiresOpenGL() const {
+     case FeatureMatcherType::SIFT_LIGHTGLUE:
+     case FeatureMatcherType::ALIKED_BRUTEFORCE:
+     case FeatureMatcherType::ALIKED_LIGHTGLUE:
++    case FeatureMatcherType::CUSIFT_GEMM:
+       return false;
+     default:
+       ThrowUnknownFeatureMatcherType(type);
+@@ -116,6 +127,23 @@ bool FeatureMatchingOptions::Check() const {
+     case FeatureMatcherType::ALIKED_BRUTEFORCE:
+     case FeatureMatcherType::ALIKED_LIGHTGLUE:
+       return THROW_CHECK_NOTNULL(aliked)->Check();
++    case FeatureMatcherType::CUSIFT_GEMM:
++#if !defined(COLMAP_CUSIFT_ENABLED)
++      LOG(ERROR) << "COLMAP was built without cusift (CUSIFT_ENABLED, which "
++                    "needs CUDA >= 11.2).";
++      return false;
++#else
++      // No CPU implementation to fall back to.
++      if (!use_gpu) {
++        LOG(ERROR) << "cusift feature matching requires GPU. Consider "
++                      "setting the feature matcher type to SIFT_BRUTEFORCE.";
++        return false;
++      }
++      // Not supported by CUSIFT_GEMM.
++      CHECK_OPTION(!guided_matching);
++      return THROW_CHECK_NOTNULL(sift)->Check() &&
++             THROW_CHECK_NOTNULL(cusift)->Check();
++#endif
+     default:
+       LOG(ERROR) << "Unknown feature matcher type: " << type;
+       return false;
+@@ -132,6 +160,8 @@ std::unique_ptr<FeatureMatcher> FeatureMatcher::Create(
+     case FeatureMatcherType::ALIKED_BRUTEFORCE:
+     case FeatureMatcherType::ALIKED_LIGHTGLUE:
+       return CreateAlikedFeatureMatcher(options);
++    case FeatureMatcherType::CUSIFT_GEMM:
++      return CreateCusiftFeatureMatcher(options);
+     default:
+       ThrowUnknownFeatureMatcherType(options.type);
+   }
+diff --git a/src/colmap/feature/matcher.h b/src/colmap/feature/matcher.h
+index 2e22a37e558f92ffbf76bfe0995ad02e9feefab3..b1260c817e9d4bf3d093f75cf2fa481faa057091 100644
+--- a/src/colmap/feature/matcher.h
++++ b/src/colmap/feature/matcher.h
+@@ -42,12 +42,14 @@ namespace colmap {
+ 
+ struct SiftMatchingOptions;
+ struct AlikedMatchingOptions;
++struct CusiftMatchingOptions;
+ 
+ struct FeatureMatchingTypeOptions {
+   explicit FeatureMatchingTypeOptions();
+ 
+   std::shared_ptr<SiftMatchingOptions> sift;
+   std::shared_ptr<AlikedMatchingOptions> aliked;
++  std::shared_ptr<CusiftMatchingOptions> cusift;
+ 
+   FeatureMatchingTypeOptions(const FeatureMatchingTypeOptions& other);
+   FeatureMatchingTypeOptions& operator=(
+diff --git a/src/colmap/feature/sift.cc b/src/colmap/feature/sift.cc
+index 4554cb8942ec13a767301549582fac81b7b59eb7..aa15b3b73d4ad6c051a1daf8d420abfa6b6d6a9c 100644
+--- a/src/colmap/feature/sift.cc
++++ b/src/colmap/feature/sift.cc
+@@ -62,11 +62,6 @@
+ 
+ namespace colmap {
+ 
+-constexpr int kSiftDescriptorDim = 128;
+-
+-// SIFT descriptors are normalized to length 512 (w/ quantization errors).
+-constexpr int kSqSiftDescriptorNorm = 512 * 512;
+-
+ bool SiftExtractionOptions::Check() const {
+   CHECK_OPTION_GT(max_num_features, 0);
+   CHECK_OPTION_GT(octave_resolution, 0);
+@@ -88,6 +83,35 @@ bool SiftMatchingOptions::Check() const {
+   return true;
+ }
+ 
++bool SiftMatchAcceptance::AcceptsAngular(const float best_dot,
++                                         const float second_best_dot) const {
++  constexpr float kInvSqDescriptorNorm =
++      static_cast<float>(1. / kSqSiftDescriptorNorm);
++  if (best_dot <= 0) {
++    return false;
++  }
++  // Angles, in which the thresholds are defined.
++  const float best_dist_normed =
++      std::acos(std::min(kInvSqDescriptorNorm * best_dot, 1.0f));
++  if (best_dist_normed > max_distance) {
++    return false;
++  }
++  const float second_best_dist_normed =
++      std::acos(std::min(kInvSqDescriptorNorm * second_best_dot, 1.0f));
++  // Strict, so that best == second_best is rejected.
++  return best_dist_normed < max_ratio * second_best_dist_normed;
++}
++
++bool SiftMatchAcceptance::AcceptsL2(const float best_sq_dist,
++                                    const float second_best_sq_dist) const {
++  const float max_sq_dist = kSqSiftDescriptorNorm * max_distance * max_distance;
++  if (best_sq_dist > max_sq_dist) {
++    return false;
++  }
++  // Strict, so that best == second_best is rejected.
++  return std::sqrt(best_sq_dist) < max_ratio * std::sqrt(second_best_sq_dist);
++}
++
+ namespace {
+ 
+ void WarnDarknessAdaptivityNotAvailable() {
+@@ -772,8 +796,7 @@ size_t FindBestMatchesOneWayBruteForce(
+     const float max_ratio,
+     const float max_distance,
+     std::vector<int>* matches) {
+-  constexpr float kInvSqDescriptorNorm =
+-      static_cast<float>(1. / kSqSiftDescriptorNorm);
++  const SiftMatchAcceptance acceptance{max_ratio, max_distance};
+ 
+   size_t num_matches = 0;
+   matches->resize(dot_products.rows(), -1);
+@@ -798,21 +821,7 @@ size_t FindBestMatchesOneWayBruteForce(
+       continue;
+     }
+ 
+-    // Convert to L2 distance in which the thresholds are defined.
+-    const float best_dist_normed =
+-        std::acos(std::min(kInvSqDescriptorNorm * best_dot_product, 1.0f));
+-
+-    // Check if match distance passes threshold.
+-    if (best_dist_normed > max_distance) {
+-      continue;
+-    }
+-
+-    const float second_best_dist_normed = std::acos(
+-        std::min(kInvSqDescriptorNorm * second_best_dot_product, 1.0f));
+-
+-    // Check if match passes ratio test. Keep this comparison >= in order to
+-    // ensure that the case of best == second_best is detected.
+-    if (best_dist_normed >= max_ratio * second_best_dist_normed) {
++    if (!acceptance.AcceptsAngular(best_dot_product, second_best_dot_product)) {
+       continue;
+     }
+ 
+@@ -866,7 +875,7 @@ size_t FindBestMatchesOneWayIndex(const Eigen::RowMajorMatrixXi& indices,
+                                   const float max_ratio,
+                                   const float max_distance,
+                                   std::vector<int>* matches) {
+-  const float max_l2_dist = kSqSiftDescriptorNorm * max_distance * max_distance;
++  const SiftMatchAcceptance acceptance{max_ratio, max_distance};
+ 
+   size_t num_matches = 0;
+   matches->resize(indices.rows(), -1);
+@@ -892,14 +901,7 @@ size_t FindBestMatchesOneWayIndex(const Eigen::RowMajorMatrixXi& indices,
+       continue;
+     }
+ 
+-    // Check if match distance passes threshold.
+-    if (best_l2_dist > max_l2_dist) {
+-      continue;
+-    }
+-
+-    // Check if match passes ratio test. Keep this comparison >= in order to
+-    // ensure that the case of best == second_best is detected.
+-    if (std::sqrt(best_l2_dist) >= max_ratio * std::sqrt(second_best_l2_dist)) {
++    if (!acceptance.AcceptsL2(best_l2_dist, second_best_l2_dist)) {
+       continue;
+     }
+ 
+diff --git a/src/colmap/feature/sift.h b/src/colmap/feature/sift.h
+index c39d5c595c8c55a133cfea35e5f7a1f1dcb43563..2a9604fda6a810a8005f9690a657fc359c5e36ee 100644
+--- a/src/colmap/feature/sift.h
++++ b/src/colmap/feature/sift.h
+@@ -137,6 +137,31 @@ struct SiftMatchingOptions {
+   bool Check() const;
+ };
+ 
++// SIFT descriptors have 128 dimensions and are normalized to length 512 (with
++// quantization errors).
++constexpr int kSiftDescriptorDim = 128;
++constexpr int kSqSiftDescriptorNorm = 512 * 512;
++
++// Acceptance of a one-way SIFT match from the best and second-best candidate
++// of a query, as every SIFT matcher in COLMAP applies it: the best candidate
++// must lie within max_distance and pass Lowe's ratio test against the second
++// best (strictly, so that best == second is rejected).
++struct SiftMatchAcceptance {
++  float max_ratio = 0.8f;
++  float max_distance = 0.7f;
++
++  // Candidates as inner products with the query, compared as the angles
++  // acos(dot / kSqSiftDescriptorNorm); max_distance is in radians. A query
++  // without a second candidate passes 0 (angle pi/2), and a best dot <= 0 is
++  // no candidate, as in the brute-force matcher.
++  bool AcceptsAngular(float best_dot, float second_best_dot) const;
++
++  // Candidates as squared L2 distances to the query in the descriptors' own
++  // scale; max_distance is in unit-vector distance. A query without a second
++  // candidate passes FLT_MAX, as in the index matcher.
++  bool AcceptsL2(float best_sq_dist, float second_best_sq_dist) const;
++};
++
+ std::unique_ptr<FeatureMatcher> CreateSiftFeatureMatcher(
+     const FeatureMatchingOptions& options);
+ 
+diff --git a/src/colmap/feature/types.cc b/src/colmap/feature/types.cc
+index a2938a1dfc633ef4deea4511ae808751a38e9d77..887be0acdccab9346b61a49566b92735dbca23e8 100644
+--- a/src/colmap/feature/types.cc
++++ b/src/colmap/feature/types.cc
+@@ -163,6 +163,7 @@ FeatureDescriptors FeatureDescriptors::FromFloat(
+ 
+   switch (float_desc.type) {
+     case FeatureExtractorType::SIFT:
++    case FeatureExtractorType::CUSIFT:
+       // cast each float value to uint8
+       result.data = float_desc.data.cast<uint8_t>();
+       break;
+@@ -196,6 +197,7 @@ FeatureDescriptorsFloat FeatureDescriptorsFloat::FromBytes(
+ 
+   switch (byte_desc.type) {
+     case FeatureExtractorType::SIFT:
++    case FeatureExtractorType::CUSIFT:
+       // cast each uint8 value to float
+       result.data = byte_desc.data.cast<float>();
+       break;
+diff --git a/src/colmap/feature/types.h b/src/colmap/feature/types.h
+index ae3800bf12484ba98ca3cd07f3bec9c3114950fe..e93691db83f89c77e3ed5f47cb983bee9b528b7d 100644
+--- a/src/colmap/feature/types.h
++++ b/src/colmap/feature/types.h
+@@ -39,15 +39,23 @@
+ 
+ namespace colmap {
+ 
+-MAKE_ENUM_CLASS_OVERLOAD_STREAM(
+-    FeatureExtractorType, -1, UNDEFINED, SIFT, ALIKED_N16ROT, ALIKED_N32);
++// Note that cusift produces standard SIFT descriptors and tags them
++// FeatureExtractorType::SIFT.
++MAKE_ENUM_CLASS_OVERLOAD_STREAM(FeatureExtractorType,
++                                -1,
++                                UNDEFINED,
++                                SIFT,
++                                ALIKED_N16ROT,
++                                ALIKED_N32,
++                                CUSIFT);
+ MAKE_ENUM_CLASS_OVERLOAD_STREAM(FeatureMatcherType,
+                                 -1,
+                                 UNDEFINED,
+                                 SIFT_BRUTEFORCE,
+                                 SIFT_LIGHTGLUE,
+                                 ALIKED_BRUTEFORCE,
+-                                ALIKED_LIGHTGLUE);
++                                ALIKED_LIGHTGLUE,
++                                CUSIFT_GEMM);
+ 
+ struct FeatureKeypoint {
+   FeatureKeypoint();
+diff --git a/src/colmap/retrieval/resources.cc b/src/colmap/retrieval/resources.cc
+index 85227fb72816e65b8888c3907a6f41d15ded784f..10f0d38b8b2126b10552f275e08e20d720f3d7fe 100644
+--- a/src/colmap/retrieval/resources.cc
++++ b/src/colmap/retrieval/resources.cc
+@@ -37,6 +37,8 @@ const std::filesystem::path& GetVocabTreeUriForFeatureType(
+     FeatureExtractorType feature_type) {
+   switch (feature_type) {
+     case FeatureExtractorType::SIFT:
++    // cusift writes standard SIFT descriptors (typed SIFT in the database).
++    case FeatureExtractorType::CUSIFT:
+       return kDefaultSiftVocabTreeUri;
+     case FeatureExtractorType::ALIKED_N16ROT:
+       return kDefaultAlikedN16RotVocabTreeUri;
+diff --git a/src/thirdparty/CMakeLists.txt b/src/thirdparty/CMakeLists.txt
+index 48eb5297af09f08c0c8f4e5503c43a1fb5b8a449..fbd5b4924163c1094d3c70ef08268c5c40a8b314 100644
+--- a/src/thirdparty/CMakeLists.txt
++++ b/src/thirdparty/CMakeLists.txt
+@@ -25,6 +25,9 @@ if(LSD_ENABLED)
+     add_subdirectory(LSD)
+ endif()
+ add_subdirectory(PoissonRecon)
++if(CUSIFT_ENABLED)
++    add_subdirectory(cusift)
++endif()
+ if(GPU_ENABLED)
+     add_subdirectory(SiftGPU)
+ endif()
+diff --git a/src/thirdparty/cusift/CMakeLists.txt b/src/thirdparty/cusift/CMakeLists.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..11e79a1d22a81b581c6b2d1e009cfd72b0eeaf46
+--- /dev/null
++++ b/src/thirdparty/cusift/CMakeLists.txt
+@@ -0,0 +1,38 @@
++# cusift: CUDA SIFT extractor (cudaImage/cudaSift*) and GEMM matcher
++# (matcher_gemm.{h,cu}), used by FeatureExtractorType::CUSIFT and
++# FeatureMatcherType::CUSIFT_GEMM. MIT plus third-party notices; see LICENSE.
++
++# Note: cudaSiftD.cu is deliberately NOT a source file. cudaSiftH.cu #includes
++# it, so listing it here would compile every kernel twice and fail to link.
++COLMAP_ADD_LIBRARY(
++    NAME colmap_cusift
++    TYPE STATIC
++    SRCS
++        src/cudaImage.h src/cudaImage.cu
++        src/cudaSift.h
++        src/cudaSiftD.h
++        src/fast_expn.h
++        src/cudaSiftH.cu
++        src/cudautils.h
++        src/cusift_device.h src/cusift_device.cu
++        src/matcher_gemm.h src/matcher_gemm.cu
++    PRIVATE_LINK_LIBS
++        CUDA::cudart
++        CUDA::cublas
++)
++
++target_include_directories(colmap_cusift PUBLIC
++    "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>")
++
++# cusift builds for COLMAP's CMAKE_CUDA_ARCHITECTURES, like every other CUDA
++# target; the kernels use no architecture-specific intrinsics.
++
++# --use_fast_math is part of cusift's numerics contract, not an optimization
++# choice: vl_fast_atan2_f/vl_fast_sqrt_f are replicated in CUDA and every
++# VLFeat-parity measurement was made under it. Dropping it
++# measurably *reduces* parity with COLMAP's own VLFeat backend.
++target_compile_options(colmap_cusift PRIVATE
++    $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>
++    # Matches the blanket -w/W0 this directory applies to thirdparty C/C++.
++    $<$<COMPILE_LANGUAGE:CUDA>:-w>
++)
+diff --git a/src/thirdparty/cusift/LICENSE b/src/thirdparty/cusift/LICENSE
+new file mode 100644
+index 0000000000000000000000000000000000000000..bc3a32ec5b7f66f361423dd5c6048a2611a9ed73
+--- /dev/null
++++ b/src/thirdparty/cusift/LICENSE
+@@ -0,0 +1,28 @@
++MIT License
++
++Copyright (c) 2026 Yonatan Simson
++
++Permission is hereby granted, free of charge, to any person obtaining a copy
++of this software and associated documentation files (the "Software"), to deal
++in the Software without restriction, including without limitation the rights
++to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++copies of the Software, and to permit persons to whom the Software is
++furnished to do so, subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in all
++copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++SOFTWARE.
++
++---
++
++Parts of cusift are derived from CudaSift and VLFeat, whose notices must be
++retained: see LICENSE.CudaSift (MIT, Copyright (c) 2017 Mårten Björkman) and
++LICENSE.VLFeat (BSD-2-Clause). Each source file names the notices that apply
++to it.
+diff --git a/src/thirdparty/cusift/LICENSE.CudaSift b/src/thirdparty/cusift/LICENSE.CudaSift
+new file mode 100644
+index 0000000000000000000000000000000000000000..7d7541e83c2b81886b1f48785bba6f06128b8d56
+--- /dev/null
++++ b/src/thirdparty/cusift/LICENSE.CudaSift
+@@ -0,0 +1,21 @@
++MIT License
++
++Copyright (c) 2017 Mårten Björkman
++
++Permission is hereby granted, free of charge, to any person obtaining a copy
++of this software and associated documentation files (the "Software"), to deal
++in the Software without restriction, including without limitation the rights
++to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++copies of the Software, and to permit persons to whom the Software is
++furnished to do so, subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in all
++copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++SOFTWARE.
+diff --git a/src/thirdparty/cusift/LICENSE.VLFeat b/src/thirdparty/cusift/LICENSE.VLFeat
+new file mode 100644
+index 0000000000000000000000000000000000000000..ce12d93193cf15ac349a63b4367d6f84ccc02339
+--- /dev/null
++++ b/src/thirdparty/cusift/LICENSE.VLFeat
+@@ -0,0 +1,35 @@
++The gradient-math helpers `vl_fast_atan2_f_cuda` / `vl_fast_sqrt_f_cuda` /
++`vl_fast_resqrt_f_cuda` in src/cudaSiftD.cu are verbatim CUDA
++transliterations of `vl_fast_atan2_f` / `vl_fast_sqrt_f` /
++`vl_fast_resqrt_f` from VLFeat (`colmap/src/thirdparty/VLFeat/mathop.h`), and
++the extraction pipeline reproduces the algorithm of VLFeat's `sift.c`. VLFeat
++is distributed under the following BSD 2-clause license, reproduced here in
++full:
++
++---
++
++Copyright (C) 2007-11, Andrea Vedaldi and Brian Fulkerson
++Copyright (C) 2012-13, The VLFeat Team
++All rights reserved.
++
++Redistribution and use in source and binary forms, with or without
++modification, are permitted provided that the following conditions are
++met:
++1. Redistributions of source code must retain the above copyright
++   notice, this list of conditions and the following disclaimer.
++2. Redistributions in binary form must reproduce the above copyright
++   notice, this list of conditions and the following disclaimer in the
++   documentation and/or other materials provided with the
++   distribution.
++
++THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
++"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
++LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
++A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
++HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
++SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
++LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
++DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
++THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
++(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
++OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+diff --git a/src/thirdparty/cusift/README.md b/src/thirdparty/cusift/README.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..c6cb1accf3a6e6c3efc968eac0cd7cb8eb77b178
+--- /dev/null
++++ b/src/thirdparty/cusift/README.md
+@@ -0,0 +1,176 @@
++# cusift (vendored)
++
++A CUDA SIFT extractor and a CUDA brute-force SIFT matcher, available as two
++opt-in backends:
++
++- `FeatureExtractorType::CUSIFT` (`src/colmap/feature/cusift.{h,cc}`)
++- `FeatureMatcherType::CUSIFT_GEMM` (`src/colmap/feature/cusift_matcher.{h,cc}`)
++
++They exist for two reasons:
++
++1. **Licensing.** SiftGPU's licence does not permit commercial use. cusift is
++   MIT plus BSD third-party notices (see [Licensing](#licensing)), so it gives
++   GPU SIFT to users who cannot ship SiftGPU.
++2. **Determinism.** For a given image, options and build, extraction and
++   matching return byte-identical results on every run
++   (`cusift_determinism_test`).
++
++The defaults are unchanged: SIFT extraction and matching still use SiftGPU on
++the GPU and VLFeat on the CPU unless cusift is selected.
++
++## Usage
++
++    colmap feature_extractor --FeatureExtraction.type CUSIFT ...
++    colmap exhaustive_matcher --FeatureMatching.type CUSIFT_GEMM ...
++    colmap automatic_reconstructor --feature cusift ...
++
++The two backends are independent: cusift descriptors are ordinary COLMAP SIFT
++descriptors, and `CUSIFT_GEMM` matches descriptors from any SIFT extractor.
++
++## Extractor
++
++**A VLFeat replica, not a SiftGPU replica.** cusift reimplements VLFeat's
++detector, orientation assignment and descriptor (the algorithm behind COLMAP's
++CPU SIFT backend) on the GPU, including VLFeat's fast `atan2`/`sqrt`
++approximations. Its output tracks the CPU backend closely in keypoint
++positions, scales, orientations and descriptors. Compare by position *and*
++orientation: many positions carry more than one orientation, so pairing rows by
++position alone reports spurious orientation errors.
++
++The orientation is stored in VLFeat's convention, like the CPU backend.
++SiftGPU's databases store a mirrored angle, so the two GPU backends differ
++there by design.
++
++**Octaves.** `CusiftExtraction.num_octaves` defaults to `4`, VLFeat's
++`SiftExtraction.num_octaves`, so cusift builds the CPU backend's pyramid. The
++count matters beyond the coarse scales: `max_num_features` walks levels from
++the coarsest, so extra octaves can push the finest level out of the budget.
++`-1` picks the count the way SiftGPU does as COLMAP calls it:
++`floor(log2(min(width, height))) - first_octave - 3`.
++
++**Feature cap.** `max_num_features` is applied the way VLFeat applies it:
++levels are kept coarse to fine, and the level that crosses the cap is kept
++whole. SiftGPU applies the same rule and then caps again after orientation
++assignment, dropping its finest levels, so it can return far fewer keypoints
++at the same cap.
++
++**Determinism.** The GPU appends keypoints with atomics, so their order
++depends on scheduling; cusift sorts each octave's keypoints on the host before
++orientation and description. Orientation histograms accumulate in 64-bit fixed
++point (2^-32 resolution) instead of float atomics, whose sum depends on the
++order of addition.
++
++**Unsupported options are rejected, not ignored.** cusift supports
++`first_octave` 0 or -1 and `octave_resolution` 3, and throws on
++`estimate_affine_shape`, `domain_size_pooling`, `upright`,
++`darkness_adaptivity` and `force_covariant_extractor`. The `high` and
++`extreme` presets of `automatic_reconstructor` turn on affine shape, DSP and
++guided matching, so with `--feature cusift` the reconstructor switches those
++off. Only `low` and `medium` therefore run identical settings for
++`--feature sift` and `--feature cusift`.
++
++## Matcher
++
++`CUSIFT_GEMM` computes the full descriptor similarity matrix with one cuBLAS
++SGEMM per pair, then reduces it by rows and by columns, so a single pass gives
++both directions of the cross-check. By default (`distance_type L2`) it applies
++the ratio test of COLMAP's default CPU matcher (`FindBestMatchesIndex`), with
++exact search where the CPU matcher's faiss index is approximate. With
++`distance_type ANGULAR` it returns the **same match set as COLMAP's exact CPU
++brute-force matcher** (`cpu_brute_force_matcher`) while fewer than
++`max_num_matches` matches are found (the CPU matcher has no cap), and follows
++SiftGPU's matching rules. SiftGPU's match set can still differ: it
++keeps only the first `max_num_matches` descriptors of each image, whereas
++cusift matches them all and caps the matches.
++
++- **The ratio test runs in both directions.** COLMAP's CPU matcher applies its
++  one-way test to the distance matrix and to its transpose before intersecting
++  (`sift.cc`, `FindBestMatchesBruteForce`), and SiftGPU does the same.
++- **Under ANGULAR, candidates are ranked on the raw inner
++  product and converted with a fixed 512^2.** `FindBestMatchesOneWayBruteForce` thresholds `acos(dot / 512^2)`, as
++  SiftGPU does; normalising each descriptor instead would re-rank near-ties.
++
++`FeatureMatcherType::SIFT_BRUTEFORCE` with `use_gpu = 0` is *not* an exact
++reference by default: with `cpu_brute_force_matcher = 0` it searches a faiss
++IVF index approximately. Set `cpu_brute_force_matcher = 1` when comparing.
++
++**Speed.** The GEMM writes the n1 x n2 similarity matrix to device memory and
++reads it back for each reduction, so the matcher is memory-bound and somewhat
++slower per pair than SiftGPU's.
++
++**Dependency.** The matcher links cuBLAS (`CUDA::cublas`, `PRIVATE`); SiftGPU's
++matcher does not.
++
++## Tests
++
++In `src/colmap/feature/` and `src/pycolmap/feature/`:
++
++- `cusift_test`: VLFeat parity on a synthetic image, at both backends'
++  defaults (also with the feature cap binding) and with automatic octaves; the
++  octave rule; rejected options;
++  descriptors usable by the existing SIFT matchers.
++- `cusift_matcher_test`: agreement with COLMAP's CPU brute-force matcher
++  (ANGULAR) and, at the defaults, with its default index matcher below the
++  512 descriptors where that index turns approximate; ratio test,
++  cross-check and distance thresholds.
++- `cusift_determinism_test`: identical extraction and matching output across
++  fresh and reused extractors and matchers.
++- `cusift_memory_test`: device memory is released when extractors, matchers
++  and their threads go away.
++- `cusift_pool_fallback_test`: on a device that cannot create cusift's own
++  memory pool, cusift leaves the shared default pool's memory alone.
++
++## Licensing
++
++cusift is MIT (`LICENSE`, Copyright (c) 2026 Yonatan Simson), with two
++third-party notices that must ship with any redistribution:
++
++- `LICENSE.CudaSift`: CudaSift (Mårten Björkman, MIT): CUDA scaffolding,
++  memory and pyramid plumbing (`cudaImage*`, `cudaSift*`, `cudautils.h`).
++- `LICENSE.VLFeat`: VLFeat (BSD-2-Clause): the reference algorithm, and
++  `vl_fast_atan2_f` / `vl_fast_sqrt_f` / `vl_fast_resqrt_f` replicated verbatim
++  in CUDA (`cudaSiftD.cu`).
++
++Each file's SPDX line and copyright lines name the notices that apply to it.
++
++## Provenance
++
++The CUDA scaffolding (`cudaImage*`, `cudautils.h`, the structure of
++`cudaSift*`) comes from CudaSift (https://github.com/Celebrandil/CudaSift),
++branch `AdaLovelace` at `ed5ef54c67354959e3d5fa829d30de5b278b4d62`
++(2026-03-17).
++Detection, orientation and description were rewritten as VLFeat-parity
++kernels; the matcher (`matcher_gemm.{h,cu}`) and the device shim
++(`cusift_device.{h,cu}`) are new. Notes for anyone changing the code:
++
++1. `GaussKernelSlot`'s constant-bank bookkeeping in `src/cudaSiftH.cu` is one
++   table per device, shared by all threads on it and guarded by a mutex.
++   `d_AdaptiveGaussKernel` is a per-device `__constant__` symbol, so a single
++   process-wide table is wrong across devices, and a per-thread one lets two
++   threads on the same device overwrite each other's blur weights when their
++   settings differ.
++2. Memory: cusift allocates from its own stream-ordered pool per device
++   (`cusiftMemPool`, `src/cusift_device.cu`) rather than the device's default
++   pool, whose settings stay untouched; `cusift::ReleaseUnusedMemory()`, called
++   when an extractor is destroyed, returns the pool's unused memory to the
++   driver; and each extractor's scratch (`SiftScratch`) and each matcher's
++   buffers and cuBLAS handle (`GemmMatcher`) are freed when it is destroyed.
++   They are not `thread_local`: on Windows every CUDA call made from a
++   thread-exit destructor fails, so memory freed there leaked.
++3. `CMakeLists.txt` keeps `--use_fast_math`, which is part of the VLFeat-parity
++   numerics (see the comment there), and links `CUDA::cudart` and
++   `CUDA::cublas` `PRIVATE`.
++4. `src/cusift_device.{h,cu}` let `colmap/feature/cusift.cc` initialise and
++   release the memory pool and read its usage without including
++   `<cuda_runtime.h>`. Device selection is COLMAP's own
++   (`colmap::SetBestCudaDevice`), so `gpu_index = -1` picks the same device as
++   the rest of COLMAP.
++
++## Build
++
++cusift is built with COLMAP's CUDA support when `CUSIFT_ENABLED` is on (the
++default). It needs CUDA >= 11.2 for its stream-ordered memory pool, cuBLAS
++for its matcher, CMake >= 3.17, and CUDA (not HIP) support enabled. If any is
++missing, it is disabled at configure time, and the rest of COLMAP builds as
++before. It builds for COLMAP's `CMAKE_CUDA_ARCHITECTURES`, like the other CUDA
++targets.
+diff --git a/src/thirdparty/cusift/src/cudaImage.cu b/src/thirdparty/cusift/src/cudaImage.cu
+new file mode 100644
+index 0000000000000000000000000000000000000000..18c1ff19ff6f2db4f49c5974fa367d3cd616e599
+--- /dev/null
++++ b/src/thirdparty/cusift/src/cudaImage.cu
+@@ -0,0 +1,73 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2017 Mårten Björkman (CudaSift; see ../LICENSE.CudaSift)
++// Copyright (c) 2026 Yonatan Simson (see ../LICENSE)
++
++//********************************************************//
++// CUDA SIFT extractor by Marten Bjorkman aka Celebrandil //
++//********************************************************//  
++
++#include <utility>
++
++#include "cudautils.h"
++#include "cudaImage.h"
++
++int iDivUp(int a, int b) { return (a%b != 0) ? (a/b + 1) : (a/b); }
++int iAlignUp(int a, int b) { return (a%b != 0) ?  (a - a%b + b) : a; }
++
++void CudaImage::Allocate(int w, int h, int p, float *devmem, float *hostmem)
++{
++  // Frees the buffer this image owns; reset first, so a throw cannot free it
++  // twice. With devmem set, the image becomes a view and owns nothing.
++  float *owned = d_internalAlloc ? d_data : NULL;
++  d_data = NULL;
++  d_internalAlloc = false;
++  if (owned!=NULL)
++    safeCall(cusiftFree(owned));
++  width = w;
++  height = h;
++  pitch = p;
++  d_data = devmem;
++  h_data = hostmem;
++  if (devmem==NULL) {
++    // Pool-backed (see cusiftMallocPitch); pitch is the same value
++    // cudaMallocPitch returned before, computed rather than queried.
++    safeCall(cusiftMallocPitch(&d_data, &pitch, width, height));
++    d_internalAlloc = true;
++  }
++}
++
++CudaImage::CudaImage() :
++  width(0), height(0), pitch(0), h_data(NULL), d_data(NULL), d_internalAlloc(false)
++{
++}
++
++CudaImage::CudaImage(CudaImage &&other) noexcept : CudaImage()
++{
++  *this = std::move(other);
++}
++
++CudaImage &CudaImage::operator=(CudaImage &&other) noexcept
++{
++  std::swap(width, other.width);
++  std::swap(height, other.height);
++  std::swap(pitch, other.pitch);
++  std::swap(h_data, other.h_data);
++  std::swap(d_data, other.d_data);
++  std::swap(d_internalAlloc, other.d_internalAlloc);
++  return *this;
++}
++
++CudaImage::~CudaImage()
++{
++  // Destructors must not throw; a failed free cannot be acted on here.
++  if (d_internalAlloc && d_data!=NULL)
++    (void)cusiftFree(d_data);
++  d_data = NULL;
++}
++
++void CudaImage::Upload()
++{
++  int p = sizeof(float)*pitch;
++  if (d_data!=NULL && h_data!=NULL)
++    safeCall(cudaMemcpy2D(d_data, p, h_data, sizeof(float)*width, sizeof(float)*width, height, cudaMemcpyHostToDevice));
++}
+diff --git a/src/thirdparty/cusift/src/cudaImage.h b/src/thirdparty/cusift/src/cudaImage.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..5203f7f20238cc877ddaa5c788f8dfd5362575ad
+--- /dev/null
++++ b/src/thirdparty/cusift/src/cudaImage.h
+@@ -0,0 +1,38 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2017 Mårten Björkman (CudaSift; see ../LICENSE.CudaSift)
++// Copyright (c) 2026 Yonatan Simson (see ../LICENSE)
++
++//********************************************************//
++// CUDA SIFT extractor by Marten Bjorkman aka Celebrandil //
++//********************************************************//  
++
++#ifndef CUDAIMAGE_H
++#define CUDAIMAGE_H
++
++// A pitched float image on the device. Owns its device buffer when Allocate
++// allocated it, otherwise it is a view of `devMem`; `h_data` is never owned.
++// Allocate first frees the buffer the image owns, so `devMem` must not point
++// into it. Move-only, so an owning image cannot be freed twice.
++class CudaImage {
++public:
++  int width, height;
++  int pitch;
++  float *h_data;
++  float *d_data;
++  bool d_internalAlloc;
++public:
++  CudaImage();
++  ~CudaImage();
++  CudaImage(const CudaImage &) = delete;
++  CudaImage &operator=(const CudaImage &) = delete;
++  CudaImage(CudaImage &&other) noexcept;
++  CudaImage &operator=(CudaImage &&other) noexcept;
++  void Allocate(int width, int height, int pitch, float *devMem = NULL, float *hostMem = NULL);
++  // Copies h_data to the device.
++  void Upload();
++};
++
++int iDivUp(int a, int b);
++int iAlignUp(int a, int b);
++
++#endif // CUDAIMAGE_H
+diff --git a/src/thirdparty/cusift/src/cudaSift.h b/src/thirdparty/cusift/src/cudaSift.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..bb908750d6cab6692e5548e50b0ea1c167fc6d7e
+--- /dev/null
++++ b/src/thirdparty/cusift/src/cudaSift.h
+@@ -0,0 +1,77 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2017 Mårten Björkman (CudaSift; see ../LICENSE.CudaSift)
++// Copyright (c) 2026 Yonatan Simson (see ../LICENSE)
++
++#ifndef CUDASIFT_H
++#define CUDASIFT_H
++
++#include "cudaImage.h"
++#include <array>
++#include <memory>
++#include <vector>
++
++// Packed kernel I/O for the VLFeat pipeline: only the fields the kernels read
++// and write.
++//   orientation: reads x, y, sigma, level      -> writes VLFeatOri
++//   descriptor:  reads x, y, sigma, ori, level -> writes 128 floats, rescales x/y/sigma
++// The orientation pass leaves ori unread; the host then fills it, one row per
++// angle in VLFeatOri, for the descriptor pass.
++struct VLFeatKp {
++  float x, y, sigma, ori;  // ori in RADIANS (the kernel's own convention)
++  int level;               // gradient-plane index, = is
++};
++
++// VLFeat keeps at most this many orientations per keypoint.
++constexpr int kMaxVLFeatOrientations = 4;
++
++struct VLFeatOri {                       // orientation-kernel output
++  float angles[kMaxVLFeatOrientations];  // radians, VLFeat convention
++  int count;                             // 0..kMaxVLFeatOrientations
++};
++
++struct PackedScratch;
++
++// Grow-only kernel I/O buffers (pinned host memory and cusift-pool device
++// memory), reused across the images one extractor processes. The extractor
++// owns it, so the buffers are freed when the extractor is destroyed. Not
++// thread_local: on Windows every CUDA call made from a thread-exit destructor
++// fails ("initialization error"), so buffers released there leaked.
++class SiftScratch {
++ public:
++  SiftScratch();
++  ~SiftScratch();
++  SiftScratch(const SiftScratch &) = delete;
++  SiftScratch &operator=(const SiftScratch &) = delete;
++  // Frees the buffers; the next Get allocates them again. Never throws.
++  void Release();
++  // The buffers, with room for at least n rows, on the calling thread's device.
++  PackedScratch &Get(int n);
++
++ private:
++  std::unique_ptr<PackedScratch> packed_;
++};
++
++// A detected keypoint of one octave: scale index is, integer position
++// (ix, iy), refined position (x, y), absolute sigma, and refined scale s.
++struct DetectedKeypoint {
++  int is, ix, iy;
++  float x, y, sigma, s;
++};
++
++// Full VLFeat-parity pipeline: detection (extrema scan, Newton refinement, edge
++// test), orientation(s) and descriptors, all on the GPU, with each keypoint
++// expanded to up to maxNumOrientations orientations.
++// firstOctave = VLFeat o_min: 0, or -1 for COLMAP's default 2x-upsampled
++// extra fine octave (roughly doubles the keypoint count).
++// Without computeDescriptors, the descriptor kernel and its copies are
++// skipped and outDescriptors is left empty; the keypoints are the same.
++// The thresholds are double, as in VLFeat, and reach the refinement unrounded;
++// the coarse scan rounds 0.8 * peakThresh to float once.
++void ExtractSiftFullVLFeat(SiftScratch &scratch, CudaImage &img, int numOctaves, double peakThresh, double edgeThresh,
++                           int maxNumOrientations, int firstOctave, int maxNumFeatures,
++                           bool computeDescriptors,
++                           std::vector<float> &outX, std::vector<float> &outY,
++                           std::vector<float> &outSigma, std::vector<float> &outOrientation,
++                           std::vector<std::array<float, 128>> &outDescriptors);
++
++#endif
+diff --git a/src/thirdparty/cusift/src/cudaSiftD.cu b/src/thirdparty/cusift/src/cudaSiftD.cu
+new file mode 100644
+index 0000000000000000000000000000000000000000..9a7e1267ab03cf15c7e4542abb5270c3be92ab8f
+--- /dev/null
++++ b/src/thirdparty/cusift/src/cudaSiftD.cu
+@@ -0,0 +1,664 @@
++// SPDX-License-Identifier: MIT AND BSD-2-Clause
++// Copyright (c) 2017 Mårten Björkman (CudaSift; see ../LICENSE.CudaSift)
++// Copyright (c) 2026 Yonatan Simson (see ../LICENSE)
++// Portions from VLFeat (BSD-2-Clause; see ../LICENSE.VLFeat)
++
++//********************************************************//
++// CUDA SIFT extractor by Marten Bjorkman aka Celebrandil //
++//********************************************************//  
++
++#include "cudautils.h"
++#include "cudaSiftD.h"
++#include "cudaSift.h"
++#include "fast_expn.h"
++
++///////////////////////////////////////////////////////////////////////////////
++// Kernel configuration
++///////////////////////////////////////////////////////////////////////////////
++
++//======= VLFeat-schedule pyramid kernels (ported from               =======//
++//======= colmap/src/thirdparty/VLFeat/sift.c, BSD-2-Clause; no SiftGPU) ===//
++
++// Pure 2x decimation (no anti-alias blur) -- matches VLFeat's
++// copy_and_downsample exactly (sift.c:836-851): dst(y,x) = src(2y,2x).
++// VLFeat's octave transition assumes a blur-free decimation because the
++// correct blur is already accounted for by the per-level sigma schedule.
++__global__ void PureDecimate2xKernel(float *d_Result, float *d_Data,
++                                     int dstWidth, int dstPitch, int dstHeight,
++                                     int srcPitch)
++{
++  int x = blockIdx.x*blockDim.x + threadIdx.x;
++  int y = blockIdx.y*blockDim.y + threadIdx.y;
++  if (x>=dstWidth || y>=dstHeight) return;
++  d_Result[y*dstPitch + x] = d_Data[(2*y)*srcPitch + 2*x];
++}
++
++// Exact replica of vl_sift_detect's refinement step (sift.c:1267-1427):
++// up to 5 Newton iterations with pivoted 3x3 Gauss elimination, relocation
++// when |b[0]| or |b[1]| > 0.6, final threshold+edge test on the refined
++// position.
++//
++// Runs on the device (RefineKeypointsKernel below), straight out of the
++// pitched DoG buffer. `yo`/`so` are explicit row/plane strides (yo=pitch,
++// so=height*pitch).
++__device__ static bool RefineOneKeypoint(const float *dog,
++                              int width, int height, int yo, size_t so,
++                              int nDogLevels, int s_min, int s_max,
++                              int ix0, int iy0, int is0,
++                              double peakThresh, double edgeThresh,
++                              DetectedKeypoint &out)
++{
++  const int xo = 1;
++  int x = ix0, y = iy0;
++  const int s = is0;  // level never changes during refinement (verified)
++  double Dx=0, Dy=0, Ds=0, Dxx=0, Dyy=0, Dxy=0, Dxs=0, Dys=0;
++  double A[9], b[3] = {0,0,0};
++  int dx = 0, dy = 0;
++
++  auto at = [&](int ddx, int ddy, int dds) -> double {
++    return dog[(size_t)(s - s_min + dds)*so + (size_t)(y+ddy)*yo + (x+ddx)*xo];
++  };
++
++  for (int iter = 0; iter < 5; iter++) {
++    x += dx; y += dy;
++    if (x < 1 || x > width-2 || y < 1 || y > height-2) return false;
++
++    Dx = 0.5*(at(1,0,0) - at(-1,0,0));
++    Dy = 0.5*(at(0,1,0) - at(0,-1,0));
++    Ds = 0.5*(at(0,0,1) - at(0,0,-1));
++    double Dss_ = at(0,0,1) + at(0,0,-1) - 2.0*at(0,0,0);
++    Dxx = at(1,0,0) + at(-1,0,0) - 2.0*at(0,0,0);
++    Dyy = at(0,1,0) + at(0,-1,0) - 2.0*at(0,0,0);
++    Dxy = 0.25*(at(1,1,0) + at(-1,-1,0) - at(-1,1,0) - at(1,-1,0));
++    Dxs = 0.25*(at(1,0,1) + at(-1,0,-1) - at(-1,0,1) - at(1,0,-1));
++    Dys = 0.25*(at(0,1,1) + at(0,-1,-1) - at(0,-1,1) - at(0,1,-1));
++
++    A[0]=Dxx; A[4]=Dyy; A[8]=Dss_;
++    A[1]=A[3]=Dxy; A[2]=A[6]=Dxs; A[5]=A[7]=Dys;
++    b[0]=-Dx; b[1]=-Dy; b[2]=-Ds;
++
++    for (int j = 0; j < 3; j++) {
++      double maxabsa = 0, maxa = 0; int maxi = -1;
++      for (int i = j; i < 3; i++) {
++        double a = A[i+j*3], absa = fabs(a);
++        if (absa > maxabsa) { maxa = a; maxabsa = absa; maxi = i; }
++      }
++      if (maxabsa < 1e-10) { b[0]=b[1]=b[2]=0; break; }
++      int i = maxi;
++      for (int jj = j; jj < 3; jj++) {
++        double tmp = A[i+jj*3]; A[i+jj*3] = A[j+jj*3]; A[j+jj*3] = tmp;
++        A[j+jj*3] /= maxa;
++      }
++      double tmp = b[j]; b[j] = b[i]; b[i] = tmp;
++      b[j] /= maxa;
++      for (int ii = j+1; ii < 3; ii++) {
++        double xf = A[ii+j*3];
++        for (int jj = j; jj < 3; jj++) A[ii+jj*3] -= xf*A[j+jj*3];
++        b[ii] -= xf*b[j];
++      }
++    }
++    for (int i = 2; i > 0; i--) {
++      double xf = b[i];
++      for (int ii = i-1; ii >= 0; ii--) b[ii] -= xf*A[ii+i*3];
++    }
++
++    dx = (b[0] >  0.6 && x < width-2)  ?  1 : 0;
++    dx += (b[0] < -0.6 && x > 1)       ? -1 : 0;
++    dy = (b[1] >  0.6 && y < height-2) ?  1 : 0;
++    dy += (b[1] < -0.6 && y > 1)       ? -1 : 0;
++    if (dx == 0 && dy == 0) break;
++  }
++
++  double val = at(0,0,0) + 0.5*(Dx*b[0] + Dy*b[1] + Ds*b[2]);
++  double score = (Dxx+Dyy)*(Dxx+Dyy) / (Dxx*Dyy - Dxy*Dxy);
++  double xn = x + b[0], yn = y + b[1], sn = s + b[2];
++
++  bool good = fabs(val) > peakThresh
++      && score < (edgeThresh+1)*(edgeThresh+1)/edgeThresh && score >= 0
++      && fabs(b[0]) < 1.5 && fabs(b[1]) < 1.5 && fabs(b[2]) < 1.5
++      && xn >= 0 && xn <= width-1 && yn >= 0 && yn <= height-1
++      && sn >= s_min && sn <= s_max;
++  if (!good) return false;
++
++  out.ix = x; out.iy = y; out.is = s; out.s = (float)sn;
++  out.x = (float)xn; out.y = (float)yn;
++  return true;
++}
++
++// One thread per coarse candidate. Accepted keypoints are appended with an
++// atomic counter, so only the survivors cross PCIe. The append order is
++// nondeterministic; DetectOctaveVLFeat sorts each octave's keypoints afterwards
++// (SortOctaveKeypoints).
++__global__ void RefineKeypointsKernel(const float *dog, int width, int height,
++                                      int yo, size_t so, int nDogLevels,
++                                      int s_min, int s_max,
++                                      const int *candX, const int *candY, const int *candS,
++                                      unsigned int candCount,
++                                      double peakThresh, double edgeThresh,
++                                      DetectedKeypoint *out, unsigned int *outCount)
++{
++  unsigned int c = blockIdx.x*blockDim.x + threadIdx.x;
++  if (c >= candCount) return;
++  DetectedKeypoint kp;
++  if (!RefineOneKeypoint(dog, width, height, yo, so, nDogLevels, s_min, s_max,
++                         candX[c], candY[c], candS[c], peakThresh, edgeThresh, kp))
++    return;
++  out[atomicAdd(outCount, 1u)] = kp;
++}
++
++// Adaptive-radius separable Gaussian blur -- VLFeat truncates its smoothing
++// kernels at radius=ceil(4*sigma), so the radius follows sigma (up to ~13 for
++// the largest per-level increment). Both passes take EXPLICIT separate src/dst
++// pitches -- no same-pitch assumption between independently allocated buffers.
++// The sigma schedule is image-independent and only
++// ~8 distinct sigmas ever occur (two base blurs + the per-level increments,
++// which repeat identically in every octave), so weights live in a BANK of
++// kernels uploaded once per process instead of one synchronous
++// cudaMemcpyToSymbol per blur (24 per image). Each blur is handed the base
++// offset of its own kernel.
++#define MAX_GAUSS_RADIUS 64
++#define GAUSS_BANK_FLOATS 4096
++__constant__ float d_AdaptiveGaussKernel[GAUSS_BANK_FLOATS];
++
++__global__ void GaussianBlurHorizontalKernel(float * __restrict__ d_Result,
++                                             const float * __restrict__ d_Data,
++                                             int width, int dstPitch, int srcPitch,
++                                             int height, int radius, int kOffset)
++{
++  int x = blockIdx.x*blockDim.x + threadIdx.x;
++  int y = blockIdx.y*blockDim.y + threadIdx.y;
++  if (x>=width || y>=height) return;
++  float sum = 0.0f;
++  for (int j=-radius;j<=radius;j++) {
++    int xx = min(max(x+j,0), width-1);
++    sum += d_AdaptiveGaussKernel[kOffset+j+radius] * d_Data[y*srcPitch+xx];
++  }
++  d_Result[y*dstPitch+x] = sum;
++}
++
++__global__ void GaussianBlurVerticalKernel(float * __restrict__ d_Result,
++                                           const float * __restrict__ d_Data,
++                                           int width, int dstPitch, int srcPitch,
++                                           int height, int radius, int kOffset)
++{
++  int x = blockIdx.x*blockDim.x + threadIdx.x;
++  int y = blockIdx.y*blockDim.y + threadIdx.y;
++  if (x>=width || y>=height) return;
++  float sum = 0.0f;
++  for (int j=-radius;j<=radius;j++) {
++    int yy = min(max(y+j,0), height-1);
++    sum += d_AdaptiveGaussKernel[kOffset+j+radius] * d_Data[yy*srcPitch+x];
++  }
++  d_Result[y*dstPitch+x] = sum;
++}
++
++// 2x linear upsample, one dimension at a time -- matches VLFeat's
++// copy_and_upsample_rows exactly (sift.c:738-758): even output samples copy
++// the input directly, odd samples are the average of the two neighboring
++// input samples, with the last input sample repeated at the far edge (no
++// extrapolation). Applying this once horizontally then once vertically
++// reproduces VLFeat's actual o_min<0 upsampling (which does it via two
++// transposed passes -- mathematically identical result, done here without
++// the transpose since CUDA addressing doesn't need it).
++__global__ void Upsample2xHorizontalKernel(float *d_Result, const float *d_Data,
++                                           int srcWidth, int dstPitch, int srcPitch, int height)
++{
++  int xh = blockIdx.x*blockDim.x + threadIdx.x;  // output column, 0..2*srcWidth-1
++  int y = blockIdx.y*blockDim.y + threadIdx.y;
++  int dstWidth = 2*srcWidth;
++  if (xh>=dstWidth || y>=height) return;
++  int x0 = xh/2;
++  if ((xh & 1) == 0) {
++    d_Result[y*dstPitch+xh] = d_Data[y*srcPitch+x0];
++  } else {
++    int x1 = min(x0+1, srcWidth-1);
++    d_Result[y*dstPitch+xh] = 0.5f*(d_Data[y*srcPitch+x0] + d_Data[y*srcPitch+x1]);
++  }
++}
++
++__global__ void Upsample2xVerticalKernel(float *d_Result, const float *d_Data,
++                                         int width, int dstPitch, int srcPitch, int srcHeight)
++{
++  int x = blockIdx.x*blockDim.x + threadIdx.x;
++  int yh = blockIdx.y*blockDim.y + threadIdx.y;  // output row, 0..2*srcHeight-1
++  int dstHeight = 2*srcHeight;
++  if (x>=width || yh>=dstHeight) return;
++  int y0 = yh/2;
++  if ((yh & 1) == 0) {
++    d_Result[yh*dstPitch+x] = d_Data[y0*srcPitch+x];
++  } else {
++    int y1 = min(y0+1, srcHeight-1);
++    d_Result[yh*dstPitch+x] = 0.5f*(d_Data[y0*srcPitch+x] + d_Data[y1*srcPitch+x]);
++  }
++}
++
++// Elementwise scale (used to normalize [0,255] pixel input to [0,1] for the
++// VLFeat-schedule pyramid, as COLMAP does before calling VLFeat).
++__global__ void ScaleImageKernel(float *d_Result, float *d_Data,
++                                 int width, int dstPitch, int srcPitch, int height, float factor)
++{
++  int x = blockIdx.x*blockDim.x + threadIdx.x;
++  int y = blockIdx.y*blockDim.y + threadIdx.y;
++  if (x>=width || y>=height) return;
++  d_Result[y*dstPitch+x] = d_Data[y*srcPitch+x] * factor;
++}
++
++// Gradient magnitude+angle plane for one Gaussian level. Central differences,
++// one-sided at borders -- matches VLFeat's update_gradient exactly
++// (sift.c:1447-1484). Angle wrapped to [0, 2*pi).
++// VLFeat's update_gradient does NOT use exact sqrt/atan2 -- it uses
++// vl_fast_sqrt_f (mathop.h:479-497, the classic Carmack/Tarolli fast inverse
++// sqrt: magic constant 0x5f3759df + TWO Newton iterations) and
++// vl_fast_atan2_f (mathop.h:406-423, a polynomial approximation, max error
++// ~0.0061 rad). Replicated verbatim from VLFeat, which is BSD 2-clause --
++// see LICENSE.VLFeat, whose notice must ship with any redistribution of
++// this file -- using exact sqrtf/atan2f here would silently diverge
++// from VLFeat's actual gradient field by up to ~0.3 deg per sample, exactly
++// the kind of systematic, position-dependent bias that flips borderline
++// 0.8*max orientation peaks.
++__device__ float vl_fast_resqrt_f_cuda(float x)
++{
++  union { float f; int i; } u;
++  float xhalf = 0.5f * x;
++  u.f = x;
++  u.i = 0x5f3759df - (u.i >> 1);
++  u.f = u.f * (1.5f - xhalf*u.f*u.f);
++  u.f = u.f * (1.5f - xhalf*u.f*u.f);
++  return u.f;
++}
++
++__device__ float vl_fast_sqrt_f_cuda(float x)
++{
++  return (x < 1e-8f) ? 0.0f : x * vl_fast_resqrt_f_cuda(x);
++}
++
++// M_PI is not portable: MSVC only defines it under _USE_MATH_DEFINES, and that
++// cannot be set here because cudaSiftH.cu includes <cmath> before this file.
++// Same value as M_PI, so the float results below are unchanged.
++constexpr double kCusiftPi = 3.14159265358979323846;
++
++__device__ float vl_fast_atan2_f_cuda(float y, float x)
++{
++  const float c3 = 0.1821f;
++  const float c1 = 0.9675f;
++  float abs_y = fabsf(y) + 1.19209290e-07f;  // VL_EPSILON_F
++  float angle, r;
++  if (x >= 0.0f) {
++    r = (x - abs_y) / (x + abs_y);
++    angle = (float)(kCusiftPi / 4.0);
++  } else {
++    r = (x + abs_y) / (abs_y - x);
++    angle = (float)(3.0 * kCusiftPi / 4.0);
++  }
++  angle += (c3*r*r - c1) * r;
++  return (y < 0.0f) ? -angle : angle;
++}
++
++// Gradient magnitude and angle go to two separate planes. An interleaved float2
++// plane fetches the same bytes per sample but doubles the row length, which
++// hurts 2D-window locality in the orientation/descriptor kernels.
++__global__ void ComputeGradientPlaneKernel(const float *d_Level, int width, int pitch, int height,
++                                           float *d_GradMag, float *d_GradAng)
++{
++  int x = blockIdx.x*blockDim.x + threadIdx.x;
++  int y = blockIdx.y*blockDim.y + threadIdx.y;
++  if (x>=width || y>=height) return;
++  int xm = max(x-1,0), xp = min(x+1,width-1);
++  int ym = max(y-1,0), yp = min(y+1,height-1);
++  float l = d_Level[y*pitch+xm], r = d_Level[y*pitch+xp];
++  float u = d_Level[ym*pitch+x], d = d_Level[yp*pitch+x];
++  float gx = (x==0 || x==width-1) ? (r-l) : 0.5f*(r-l);
++  float gy = (y==0 || y==height-1) ? (d-u) : 0.5f*(d-u);
++  float mag = vl_fast_sqrt_f_cuda(gx*gx+gy*gy);
++  float ang = vl_fast_atan2_f_cuda(gy,gx);
++  const float twoPi = 6.283185307179586f;
++  ang = ang + twoPi;
++  ang = ang - twoPi*floorf(ang/twoPi);  // vl_mod_2pi_f(ang + 2*pi) equivalent
++  d_GradMag[y*pitch+x] = mag;
++  d_GradAng[y*pitch+x] = ang;
++}
++
++// VLFeat-parity orientation kernel. One block per candidate
++// keypoint (x,y,scale only -- orientation not yet known). Mirrors
++// vl_sift_calc_keypoint_orientations exactly (sift.c:1559-1699): 36-bin
++// histogram, Gaussian window sigmaw=1.5*scale, radius W=max(floor(3*sigmaw),1),
++// circular cutoff r^2<W^2+0.6, BILINEAR (soft) binning across 2 adjacent bins
++// -- VL_SIFT_BILINEAR_ORIENTATIONS is unconditionally #define'd at
++// sift.c:669, not gated behind any COLMAP option), 6-pass 3-tap box smoothing,
++// peaks where h0>0.8*max && local-max, parabolic sub-bin interpolation, up
++// to 4 angles returned (VLFeat's own cap; COLMAP's max_num_orientations=2
++// cap is applied on the host afterward, matching sift.cc:250-251).
++// Ported from that BSD source, with Lowe's papers; no SiftGPU code
++// referenced.
++//
++// I/O is PACKED (VLFeatKp in, VLFeatOri out, 20 B each; see cudaSift.h), with
++// an explicit `numKps` per octave batch. Output angles are radians in VLFeat's
++// convention (NOT degrees) and count is 0-4.
++// Deterministic histogram accumulation. Many threads add into the same
++// histogram bin, and float addition is not associative, so float atomicAdd
++// gives results that depend on thread scheduling and change from run to run.
++// Every contribution here is non-negative, so accumulate in 64-bit fixed
++// point (units of 2^-32) instead: integer addition gives the same total in any
++// order. The result is deterministic, with at most one fixed-point unit of
++// rounding per contribution; the total is rounded once more when converted
++// back to float. The totals stay far below the 2^32 range limit.
++__device__ __forceinline__ unsigned long long HistToFixed(float v)
++{
++  return __float2ull_rn(v * 4294967296.0f);
++}
++
++__device__ __forceinline__ float HistFromFixed(unsigned long long v)
++{
++  return __ull2float_rn(v) * (1.0f / 4294967296.0f);
++}
++
++__global__ void ComputeOrientationsVLFeat(
++    const float * __restrict__ d_GradMag, const float * __restrict__ d_GradAng,
++    int width, int pitch, int height, size_t levelStrideElems,
++    const VLFeatKp * __restrict__ d_kps, VLFeatOri * __restrict__ d_out, int numKps)
++{
++  __shared__ unsigned long long hist[36];
++  __shared__ float histSmooth[36];
++  __shared__ double expnTable[CUSIFT_EXPN_SZ + 1];
++  const int tid = threadIdx.x;
++  const int nthreads = blockDim.x;
++  const float twoPi = 6.283185307179586f;
++  LoadExpnTable(expnTable);
++
++  for (int bx = blockIdx.x; bx < numKps; bx += gridDim.x) {
++    for (int i = tid; i < 36; i += nthreads) hist[i] = 0ull;
++    __syncthreads();
++
++    float x = d_kps[bx].x;
++    float y = d_kps[bx].y;
++    float sigma = d_kps[bx].sigma;
++    int level = d_kps[bx].level;
++
++    float sigmaw = 1.5f * sigma;
++    int W = max((int)floorf(3.0f * sigmaw), 1);
++
++    int xi = (int)(x + 0.5f);
++    int yi = (int)(y + 0.5f);
++
++    const float *gmag = d_GradMag + level * levelStrideElems;
++    const float *gang = d_GradAng + level * levelStrideElems;
++
++    int dyMin = max(-W, -yi), dyMax = min(W, height - 1 - yi);
++    int dxMin = max(-W, -xi), dxMax = min(W, width - 1 - xi);
++    int nxRange = dxMax - dxMin + 1;
++    int nyRange = dyMax - dyMin + 1;
++    int total = (nxRange > 0 && nyRange > 0) ? nxRange * nyRange : 0;
++
++    for (int idx = tid; idx < total; idx += nthreads) {
++      int ys = dyMin + idx / nxRange;
++      int xs = dxMin + idx % nxRange;
++
++      float dx = (float)(xi + xs) - x;
++      float dy = (float)(yi + ys) - y;
++      float r2 = dx*dx + dy*dy;
++      if (r2 >= (float)W*W + 0.6f) continue;
++
++      int px = xi + xs, py = yi + ys;
++      float mod = gmag[py*pitch + px];
++      float ang = gang[py*pitch + px];
++      float wgt =
++          (float)FastExpn(expnTable, (double)r2 / (2.0 * sigmaw * sigmaw));
++
++      // Bilinear (soft) binning across 2 adjacent bins -- VLFeat's actual
++      // code path (VL_SIFT_BILINEAR_ORIENTATIONS is unconditionally #define'd
++      // at sift.c:669). Matches sift.c:1636-1644 exactly.
++      float fbin = 36.0f * ang / twoPi;
++      int bin = (int)floorf(fbin - 0.5f);
++      float rbin = fbin - (float)bin - 0.5f;
++      int bin0 = ((bin % 36) + 36) % 36;
++      int bin1 = ((bin + 1) % 36 + 36) % 36;
++      atomicAdd(hist + bin0, HistToFixed((1.0f - rbin) * mod * wgt));
++      atomicAdd(hist + bin1, HistToFixed(rbin * mod * wgt));
++    }
++    __syncthreads();
++
++    // 6-pass 3-tap box smoothing + peak detection: sequential, single thread
++    // (36 elements x 6 passes is trivial next to the accumulation above).
++    if (tid == 0) {
++      for (int i = 0; i < 36; i++) histSmooth[i] = HistFromFixed(hist[i]);
++      for (int iter = 0; iter < 6; iter++) {
++        float prev = histSmooth[35];
++        float first = histSmooth[0];
++        int i;
++        for (i = 0; i < 35; i++) {
++          float newh = (prev + histSmooth[i] + histSmooth[(i+1) % 36]) / 3.0f;
++          prev = histSmooth[i];
++          histSmooth[i] = newh;
++        }
++        histSmooth[i] = (prev + histSmooth[i] + first) / 3.0f;
++      }
++
++      float maxh = 0.0f;
++      for (int i = 0; i < 36; i++) maxh = fmaxf(maxh, histSmooth[i]);
++
++      int nangles = 0;
++      float angles[kMaxVLFeatOrientations];
++      for (int i = 0; i < 36 && nangles < kMaxVLFeatOrientations; i++) {
++        float h0 = histSmooth[i];
++        float hm = histSmooth[(i - 1 + 36) % 36];
++        float hp = histSmooth[(i + 1) % 36];
++        if (h0 > 0.8f*maxh && h0 > hm && h0 > hp) {
++          float di = -0.5f * (hp - hm) / (hp + hm - 2.0f*h0);
++          float th = twoPi * ((float)i + di + 0.5f) / 36.0f;
++          angles[nangles++] = th;
++        }
++      }
++      for (int k = 0; k < kMaxVLFeatOrientations; k++) d_out[bx].angles[k] = (nangles > k) ? angles[k] : 0.0f;
++      d_out[bx].count = nangles;
++    }
++    __syncthreads();
++  }
++}
++
++// VLFeat-parity descriptor kernel. One block per keypoint; window
++// size is data-dependent (grows with the keypoint's own sigma), so threads
++// grid-stride over the (2W+1)x(2W+1) pixel window. Samples read from the
++// PRECOMPUTED per-level gradient buffer for this octave, indexed by the
++// keypoint's own assigned level (VLFeatKp::level) -- not a shared per-octave
++// texture. Mirrors vl_sift_calc_keypoint_descriptor (sift.c:1923-2100):
++// magnif=3.0, NBP=4, NBO=8, window sigma=NBP/2, centered 2x2x2 trilinear
++// binning, L2->clamp(0.2)->L2 normalization. Ported from that BSD source,
++// with Lowe's papers; no SiftGPU code referenced.
++//
++// Launch with a 1D block (blockDim.y == blockDim.z == 1) whose size is a power
++// of two from 128 to 1024: threads are indexed by threadIdx.x alone, so a 2D
++// block would add every contribution several times; threads 0..127 write the
++// 128 bins; and the norm reductions halve blockDim.x. The host launches 256
++// threads; `partial` holds the CUDA maximum of 1024.
++#define VLDESC_NBP 4
++#define VLDESC_NBO 8
++__global__ void ExtractSiftDescriptorsVLFeat(
++    const float * __restrict__ d_GradMag,   // octave-combined, level-stacked planes
++    const float * __restrict__ d_GradAng,
++    int width, int pitch, int height, size_t levelStrideElems,
++    VLFeatKp * __restrict__ d_kps, float * __restrict__ d_desc, int numKps,
++    float subsampling, float magnif)
++{
++  __shared__ unsigned long long buffer[VLDESC_NBP*VLDESC_NBP*VLDESC_NBO];  // 128
++  __shared__ float partial[1024];
++  __shared__ double expnTable[CUSIFT_EXPN_SZ + 1];
++  const int tid = threadIdx.x;
++  const int nthreads = blockDim.x;
++  const float twoPi = 6.283185307179586f;
++  LoadExpnTable(expnTable);
++
++  for (int bx = blockIdx.x; bx < numKps; bx += gridDim.x) {
++    for (int i = tid; i < 128; i += nthreads) buffer[i] = 0ull;
++    __syncthreads();
++
++    float x = d_kps[bx].x;
++    float y = d_kps[bx].y;
++    float sigma = d_kps[bx].sigma;
++    int level = d_kps[bx].level;
++    float angle0 = d_kps[bx].ori;   // already radians in VLFeatKp
++
++    float SBP = magnif*sigma + 1e-10f;
++    int W = (int)floorf(sqrtf(2.0f)*SBP*(VLDESC_NBP+1)/2.0f + 0.5f);
++
++    int xi = (int)(x + 0.5f);
++    int yi = (int)(y + 0.5f);
++    float st0 = sinf(angle0), ct0 = cosf(angle0);
++
++    const float *gmag = d_GradMag + level*levelStrideElems;
++    const float *gang = d_GradAng + level*levelStrideElems;
++
++    int dyMin = max(-W, 1-yi), dyMax = min(W, height-yi-2);
++    int dxMin = max(-W, 1-xi), dxMax = min(W, width-xi-2);
++    int nxRange = dxMax - dxMin + 1;
++    int nyRange = dyMax - dyMin + 1;
++    int total = (nxRange>0 && nyRange>0) ? nxRange*nyRange : 0;
++
++    for (int idx = tid; idx < total; idx += nthreads) {
++      int dyi = dyMin + idx/nxRange;
++      int dxi = dxMin + idx%nxRange;
++
++      int px = xi+dxi, py = yi+dyi;
++      float mod = gmag[py*pitch+px];
++      float angle = gang[py*pitch+px];
++      float theta = angle - angle0;
++      theta = theta - twoPi*floorf(theta/twoPi);  // wrap to [0,2pi)
++
++      float dx = (float)(xi+dxi) - x;
++      float dy = (float)(yi+dyi) - y;
++      float nx = ( ct0*dx + st0*dy) / SBP;
++      float ny = (-st0*dx + ct0*dy) / SBP;
++      float nt = VLDESC_NBO * theta / twoPi;
++
++      float wsigma = VLDESC_NBP / 2.0f;
++      float win = (float)FastExpn(
++          expnTable, (nx*nx + ny*ny) / (2.0 * wsigma * wsigma));
++
++      int binx = (int)floorf(nx - 0.5f);
++      int biny = (int)floorf(ny - 0.5f);
++      int bint = (int)floorf(nt);
++      float rbinx = nx - (binx + 0.5f);
++      float rbiny = ny - (biny + 0.5f);
++      float rbint = nt - bint;
++
++      for (int dbinx = 0; dbinx < 2; dbinx++) {
++        for (int dbiny = 0; dbiny < 2; dbiny++) {
++          for (int dbint = 0; dbint < 2; dbint++) {
++            int bx_ = binx + dbinx, by_ = biny + dbiny;
++            if (bx_ >= -(VLDESC_NBP/2) && bx_ < (VLDESC_NBP/2) &&
++                by_ >= -(VLDESC_NBP/2) && by_ < (VLDESC_NBP/2)) {
++              float weight = win * mod
++                  * fabsf(1.0f - dbinx - rbinx)
++                  * fabsf(1.0f - dbiny - rbiny)
++                  * fabsf(1.0f - dbint - rbint);
++              int bt_ = (bint + dbint) % VLDESC_NBO;
++              if (bt_ < 0) bt_ += VLDESC_NBO;
++              // Write directly in COLMAP's "UBC" orientation-bin order (the
++              // convention SiftGPU/Lowe binaries and existing COLMAP DBs
++              // use), not VLFeat's native order -- matches
++              // TransformVLFeatToUBCFeatureDescriptors exactly
++              // (colmap/src/colmap/feature/sift.cc:118-131): q={0,7,6,5,4,3,2,1},
++              // i.e. bin 0 fixed, bins 1..7 reversed, per spatial cell.
++              int bt_ubc = (VLDESC_NBO - bt_) % VLDESC_NBO;
++              int arrIdx = (by_ + VLDESC_NBP/2)*(VLDESC_NBO*VLDESC_NBP)
++                         + (bx_ + VLDESC_NBP/2)*VLDESC_NBO + bt_ubc;
++              atomicAdd(buffer + arrIdx, HistToFixed(weight));
++            }
++          }
++        }
++      }
++    }
++    __syncthreads();
++
++    // Normalize: L2 -> clamp(0.2) -> L2, as VLFeat does.
++    float val = (tid < 128) ? HistFromFixed(buffer[tid]) : 0.0f;
++    partial[tid] = (tid < 128) ? val*val : 0.0f;
++    __syncthreads();
++    for (int s = nthreads/2; s > 0; s >>= 1) { if (tid<s) partial[tid] += partial[tid+s]; __syncthreads(); }
++    float norm1 = sqrtf(partial[0]) + 1e-12f;
++    float clamped = (tid < 128) ? fminf(val/norm1, 0.2f) : 0.0f;
++    __syncthreads();
++    partial[tid] = (tid < 128) ? clamped*clamped : 0.0f;
++    __syncthreads();
++    for (int s = nthreads/2; s > 0; s >>= 1) { if (tid<s) partial[tid] += partial[tid+s]; __syncthreads(); }
++    float norm2 = sqrtf(partial[0]) + 1e-12f;
++    if (tid < 128) d_desc[(size_t)bx*128 + tid] = clamped / norm2;
++    __syncthreads();
++
++    if (tid == 0) {
++      d_kps[bx].x *= subsampling;
++      d_kps[bx].y *= subsampling;
++      d_kps[bx].sigma *= subsampling;
++    }
++    __syncthreads();
++  }
++}
++
++//======= Detection (ported from colmap/src/thirdparty/VLFeat/            =//
++//======= sift.c, BSD-2-Clause; no SiftGPU code)                           =//
++
++// DoG plane = gaussB - gaussA, matches vl_sift_detect's own DoG computation
++// (sift.c:1176-1185) exactly -- plain pointwise difference of two adjacent
++// Gaussian levels, no separate blur.
++__global__ void ComputeDogPlaneKernel(const float *d_GaussA, const float *d_GaussB,
++                                      int width, int pitch, int height, float *d_Dog)
++{
++  int x = blockIdx.x*blockDim.x + threadIdx.x;
++  int y = blockIdx.y*blockDim.y + threadIdx.y;
++  if (x>=width || y>=height) return;
++  int idx = y*pitch+x;
++  d_Dog[idx] = d_GaussB[idx] - d_GaussA[idx];
++}
++
++// Coarse (pre-refinement) 26-neighbor DoG extrema scan -- matches
++// vl_sift_detect's CHECK_NEIGHBORS macro exactly (sift.c:1199-1232):
++// threshold |v| >= 0.8*peak_thresh, strict extremum over all 26 neighbors in
++// the 3x3x3 cube (x,y,s). Only the interior is scanned (x,y in [1,w-2],
++// s-plane-index in [1, nDogLevels-2]) -- same border margin as VLFeat.
++// Candidates are appended (ix, iy, s) to a flat output buffer via an atomic
++// counter; s here is the TRUE VLFeat level value (dogPlaneIdx - 1, since
++// s_min=-1 and dogPlaneIdx = s - s_min). Refinement (Newton, relocation,
++// edge test) runs afterwards in RefineKeypointsKernel, one thread per
++// candidate. Every extremum is counted, even past maxCandidates, so the
++// caller can detect an overflow and rescan.
++__global__ void FindDogExtremaKernel(const float *d_Dog, int width, int pitch, int height,
++                                     int nDogLevels, float coarseThresh,
++                                     int *d_CandX, int *d_CandY, int *d_CandS,
++                                     int maxCandidates, unsigned int *d_CandCount)
++{
++  int x = blockIdx.x*blockDim.x + threadIdx.x + 1;
++  int y = blockIdx.y*blockDim.y + threadIdx.y + 1;
++  int sIdx = blockIdx.z + 1;  // dog-plane index, interior range [1, nDogLevels-2]
++  if (x >= width-1 || y >= height-1 || sIdx >= nDogLevels-1) return;
++
++  // Plane stride, in size_t: a plane of an upsampled large image can exceed
++  // the int range once multiplied by the plane index.
++  const size_t so = (size_t)pitch*height;
++  const float *pt = d_Dog + sIdx*so + (size_t)y*pitch + x;
++  float v = *pt;
++  const float th = coarseThresh;  // float(0.8 * peakThresh), VLFeat's threshold
++
++  bool isMax = v >= th;
++  bool isMin = v <= -th;
++  if (!isMax && !isMin) return;
++
++  // All 26 combinations of (dx,dy,ds) in {-1,0,1}^3 except (0,0,0), in
++  // lexicographic order.
++  const int dxs[26] = {-1,-1,-1,-1,-1,-1,-1,-1,-1,0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,1};
++  const int dys[26] = {-1,-1,-1,0,0,0,1,1,1,-1,-1,-1,0,0,1,1,1,-1,-1,-1,0,0,0,1,1,1};
++  const int dss[26] = {-1,0,1,-1,0,1,-1,0,1,-1,0,1,-1,1,-1,0,1,-1,0,1,-1,0,1,-1,0,1};
++  #pragma unroll
++  for (int k = 0; k < 26; k++) {
++    float nv = *(pt + dxs[k] + dys[k]*pitch + dss[k]*(ptrdiff_t)so);
++    if (isMax && v <= nv) { isMax = false; }
++    if (isMin && v >= nv) { isMin = false; }
++  }
++  if (!isMax && !isMin) return;
++
++  unsigned int idx = atomicAdd(d_CandCount, 1);
++  if ((int)idx < maxCandidates) {
++    d_CandX[idx] = x;
++    d_CandY[idx] = y;
++    d_CandS[idx] = sIdx - 1;  // true VLFeat level s = dogPlaneIdx - 1 (s_min=-1)
++  }
++}
++
+diff --git a/src/thirdparty/cusift/src/cudaSiftD.h b/src/thirdparty/cusift/src/cudaSiftD.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..f6e95d7a0876af90ed4ddf4f70d5e866764e3cd4
+--- /dev/null
++++ b/src/thirdparty/cusift/src/cudaSiftD.h
+@@ -0,0 +1,14 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2017 Mårten Björkman (CudaSift; see ../LICENSE.CudaSift)
++// Copyright (c) 2026 Yonatan Simson (see ../LICENSE)
++
++//********************************************************//
++// CUDA SIFT extractor by Marten Bjorkman aka Celebrandil //
++//********************************************************//  
++
++#ifndef CUDASIFTD_H
++#define CUDASIFTD_H
++
++#define NUM_SCALES      3
++
++#endif
+diff --git a/src/thirdparty/cusift/src/cudaSiftH.cu b/src/thirdparty/cusift/src/cudaSiftH.cu
+new file mode 100644
+index 0000000000000000000000000000000000000000..7a157523f7a5bedff4e86084e5a7cbe7b8fb52d7
+--- /dev/null
++++ b/src/thirdparty/cusift/src/cudaSiftH.cu
+@@ -0,0 +1,643 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2017 Mårten Björkman (CudaSift; see ../LICENSE.CudaSift)
++// Copyright (c) 2026 Yonatan Simson (see ../LICENSE)
++
++//********************************************************//
++// CUDA SIFT extractor by Mårten Björkman aka Celebrandil //
++//********************************************************//  
++
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <cmath>
++#include <algorithm>
++#include <array>
++#include <vector>
++#include <map>
++#include <mutex>
++#include <string>
++#include "cudautils.h"
++
++#include "cudaImage.h"
++#include "cudaSift.h"
++#include "cudaSiftD.h"
++
++#include "cudaSiftD.cu"
++
++//======= VLFeat-schedule pyramid + descriptor (follows the schedule of ====//
++//======= colmap/src/thirdparty/VLFeat/sift.c, BSD-2-Clause; no SiftGPU) ===//
++// Builds a scale-space pyramid referenced to VLFeat's own absolute-sigma
++// schedule (not CudaSift's internal blur bookkeeping), so octave/level
++// assignment follows VLFeat exactly.
++//
++// Formulas verified directly against colmap/src/thirdparty/VLFeat/sift.c:
++//   vl_sift_new (874-935):                sigman=0.5, sigma0=1.6*sigmak,
++//                                          sigmak=2^(1/S), s_min=-1, s_max=S+1
++//   vl_sift_process_first_octave (977-1062): base-level blur-up, per-level
++//                                          incremental blur dsigma0*sigmak^s
++//   vl_sift_process_next_octave (1097-1136): pure 2x decimation of the
++//                                          previous octave's level s_min+S,
++//                                          NO extra blur needed (sa==sb by
++//                                          construction -- verified exactly)
++//   copy_and_downsample (836-851):        pure decimation, no anti-alias blur
++//   update_gradient (1447-1484):          central differences, one-sided at
++//                                          borders, angle wrapped to [0,2pi)
++
++// Gaussian blur with a radius adapted to sigma -- see cudaSiftD.cu's
++// GaussianBlurHorizontalKernel/GaussianBlurVerticalKernel comment for why a
++// fixed radius-4 blur under-blurs the VLFeat sigma schedule.
++// Memoized slot in the constant kernel bank for `sigma`. Keyed on the
++// exact float bit pattern, so a hit reuses bit-identical weights; a miss
++// computes them and appends. ~8 distinct sigmas per process, so all
++// misses happen on the first image and every later blur is upload-free.
++//
++// One slot table per device, shared by every thread on it and guarded by a
++// mutex. d_AdaptiveGaussKernel is a per-device __constant__ symbol, so the
++// table must be per device (a slot recorded on device 0 was never uploaded to
++// device 1) and must not be per thread: two threads on one device would each
++// start at offset 0 and overwrite each other's weights whenever their sigma
++// sequences differ, e.g. with different first_octave settings.
++//
++// A slot is recorded only after its upload has been issued, under the lock, so
++// a thread can never be handed an offset whose weights are not on their way.
++// The upload and every blur kernel run on the legacy default stream, which is
++// shared by all host threads on a device, so the kernels that read a slot are
++// ordered after the upload that wrote it.
++struct GaussKernelBank {
++  std::vector<std::pair<uint32_t, int>> slots;   // (sigma bits, offset)
++  int used = 0;
++};
++
++static int GaussKernelSlot(float sigma, int radius)
++{
++  int dev = 0;
++  safeCall(cudaGetDevice(&dev));
++  static std::mutex mutex;
++  static std::map<int, GaussKernelBank> banks;
++  std::lock_guard<std::mutex> lock(mutex);
++  GaussKernelBank &bank = banks[dev];
++  std::vector<std::pair<uint32_t, int>> &slots = bank.slots;
++  int &used = bank.used;
++
++  uint32_t key;
++  std::memcpy(&key, &sigma, sizeof(key));
++  for (const auto &s : slots)
++    if (s.first == key) return s.second;
++
++  int n = 2 * radius + 1;
++  if (used + n > GAUSS_BANK_FLOATS) {
++    throw std::runtime_error(
++        "cusift: Gaussian kernel bank exhausted (" + std::to_string(slots.size()) +
++        " slots, " + std::to_string(used) + " floats)");
++  }
++  std::vector<float> kernel(n);
++  float sum = 0.0f;
++  for (int j = -radius; j <= radius; j++) {
++    kernel[j + radius] = std::exp(-(float)(j * j) / (2.0f * sigma * sigma));
++    sum += kernel[j + radius];
++  }
++  for (auto &v : kernel) v /= sum;
++  safeCall(cudaMemcpyToSymbol(d_AdaptiveGaussKernel, kernel.data(),
++                              kernel.size() * sizeof(float), used * sizeof(float)));
++  int offset = used;
++  used += n;
++  slots.emplace_back(key, offset);
++  return offset;
++}
++
++static void AdaptiveGaussianBlur(CudaImage &dst, CudaImage &src, float sigma)
++{
++  int radius = std::min((int)std::ceil(4.0f * sigma), MAX_GAUSS_RADIUS);
++  radius = std::max(radius, 1);
++  int kOffset = GaussKernelSlot(sigma, radius);
++
++  CudaImage tmp;
++  tmp.Allocate(src.width, src.height, iAlignUp(src.width, 128));
++  dim3 threads(16, 16);
++  dim3 blocks(iDivUp(src.width, 16), iDivUp(src.height, 16));
++  GaussianBlurHorizontalKernel<<<blocks, threads>>>(tmp.d_data, src.d_data,
++      src.width, tmp.pitch, src.pitch, src.height, radius, kOffset);
++  checkMsg("GaussianBlurHorizontalKernel() execution failed\n");
++  GaussianBlurVerticalKernel<<<blocks, threads>>>(dst.d_data, tmp.d_data,
++      dst.width, dst.pitch, tmp.pitch, dst.height, radius, kOffset);
++  checkMsg("GaussianBlurVerticalKernel() execution failed\n");
++}
++
++static void Decimate2x(CudaImage &dst, CudaImage &src)
++{
++  dim3 threads(16, 16);
++  dim3 blocks(iDivUp(dst.width, 16), iDivUp(dst.height, 16));
++  PureDecimate2xKernel<<<blocks, threads>>>(dst.d_data, src.d_data,
++      dst.width, dst.pitch, dst.height, src.pitch);
++  checkMsg("PureDecimate2xKernel() execution failed\n");
++}
++
++// 2x upsample matching VLFeat's copy_and_upsample_rows (see
++// Upsample2xHorizontalKernel/Upsample2xVerticalKernel), for octave -1.
++static void Upsample2x(CudaImage &dst, CudaImage &src)
++{
++  CudaImage tmp;
++  tmp.Allocate(2*src.width, src.height, iAlignUp(2*src.width, 128));
++  dim3 threadsH(16, 16);
++  dim3 blocksH(iDivUp(2*src.width, 16), iDivUp(src.height, 16));
++  Upsample2xHorizontalKernel<<<blocksH, threadsH>>>(tmp.d_data, src.d_data,
++      src.width, tmp.pitch, src.pitch, src.height);
++  checkMsg("Upsample2xHorizontalKernel() execution failed\n");
++  dim3 threadsV(16, 16);
++  dim3 blocksV(iDivUp(dst.width, 16), iDivUp(2*src.height, 16));
++  Upsample2xVerticalKernel<<<blocksV, threadsV>>>(dst.d_data, tmp.d_data,
++      dst.width, dst.pitch, tmp.pitch, src.height);
++  checkMsg("Upsample2xVerticalKernel() execution failed\n");
++}
++
++static void ComputeGradientPlaneFor(CudaImage &level, CudaImage &gradMag, CudaImage &gradAng)
++{
++  dim3 threads(16, 16);
++  dim3 blocks(iDivUp(level.width, 16), iDivUp(level.height, 16));
++  ComputeGradientPlaneKernel<<<blocks, threads>>>(level.d_data, level.width, level.pitch, level.height,
++      gradMag.d_data, gradAng.d_data);
++  checkMsg("ComputeGradientPlaneKernel() execution failed\n");
++}
++
++// One VLFeat octave: nLevels = numScales+3 Gaussian levels (s = s_min..s_max,
++// s_min=-1) stored as contiguous slices of one buffer (slice stride =
++// height*pitch). Keypoints are detected only at levels s = 0..numScales-1, so
++// gradient magnitude and angle are kept for those numScales levels alone:
++// gradient slice s holds Gaussian slice s - s_min (VLFeatKp::level).
++struct VLFeatOctaveBuffers {
++  int width, height, pitch;
++  int nLevels;
++  CudaImage gauss;    // nLevels slices, self-allocated as one block below
++  CudaImage gradMag;  // numScales slices; see ComputeGradientPlaneKernel for
++  CudaImage gradAng;  // why these are NOT interleaved into one float2 plane
++};
++
++// Non-owning per-level view into a combined (stacked) buffer -- slice i
++// occupies rows [i*h, (i+1)*h) of the combined image.
++static CudaImage LevelView(CudaImage &combined, int levelIdx, int w, int h, int p)
++{
++  CudaImage v;
++  v.Allocate(w, h, p, combined.d_data + (size_t)levelIdx * h * p);
++  return v;
++}
++
++// Builds one octave either from the previous octave's top level (decimated,
++// no extra blur: sa == sb at octave transitions, as in
++// vl_sift_process_next_octave) or, for the first octave, from `base`, which
++// already carries blur `baseSigma`: VLFeat's sigman * 2^-o_min, i.e. 0.5 for
++// the image itself (o_min 0) and 1.0 for its 2x upsampling (o_min -1,
++// sift.c:1046).
++static void BuildVLFeatOctave(VLFeatOctaveBuffers &oct, CudaImage *prevTopLevel,
++                              CudaImage *base, float baseSigma, int numScales)
++{
++  const int s_min = -1, s_max = numScales + 1;
++  const int nLevels = s_max - s_min + 1;  // = numScales+3
++  const float sigmak = std::pow(2.0f, 1.0f / numScales);
++  const float sigma0 = 1.6f * sigmak;
++  const float dsigma0 = sigma0 * std::sqrt(1.0f - 1.0f / (sigmak * sigmak));
++
++  int w, h;
++  if (prevTopLevel) { w = prevTopLevel->width / 2; h = prevTopLevel->height / 2; }
++  else              { w = base->width;             h = base->height; }
++
++  oct.gauss.Allocate(w, h * nLevels, iAlignUp(w, 128));
++  oct.gradMag.Allocate(w, h * numScales, iAlignUp(w, 128));
++  oct.gradAng.Allocate(w, h * numScales, iAlignUp(w, 128));
++  int p = oct.gauss.pitch;
++  // The pitch depends only on the width, so all three agree; slice
++  // addressing below relies on it.
++  if (oct.gradMag.pitch != p || oct.gradAng.pitch != p) {
++    throw std::runtime_error("cusift: unexpected pitch mismatch in BuildVLFeatOctave");
++  }
++  oct.width = w; oct.height = h; oct.pitch = p; oct.nLevels = nLevels;
++
++  CudaImage lvl0 = LevelView(oct.gauss, 0, w, h, p);
++  if (prevTopLevel) {
++    Decimate2x(lvl0, *prevTopLevel);
++  } else {
++    // AdaptiveGaussianBlur takes explicit separate src/dst pitches.
++    const float sa = sigma0 * std::pow(sigmak, (float)s_min);
++    AdaptiveGaussianBlur(lvl0, *base,
++                         sa > baseSigma ? std::sqrt(sa * sa - baseSigma * baseSigma)
++                                        : 0.001f);
++  }
++  for (int s = s_min + 1; s <= s_max; s++) {
++    CudaImage prev = LevelView(oct.gauss, s - s_min - 1, w, h, p);
++    CudaImage cur = LevelView(oct.gauss, s - s_min, w, h, p);
++    float sd = dsigma0 * std::pow(sigmak, (float)s);
++    AdaptiveGaussianBlur(cur, prev, std::max(sd, 0.001f));
++  }
++  for (int s = 0; s < numScales; s++) {
++    CudaImage lvl = LevelView(oct.gauss, s - s_min, w, h, p);
++    CudaImage gm = LevelView(oct.gradMag, s, w, h, p);
++    CudaImage ga = LevelView(oct.gradAng, s, w, h, p);
++    ComputeGradientPlaneFor(lvl, gm, ga);
++  }
++}
++
++// Detection. DetectedKeypoint (declared in cudaSift.h) mirrors
++// VlSiftKeypoint's fields except the octave o, which the caller tracks:
++// is = coarse detection level, ix/iy = coarse pixel, x/y/sigma = refined
++// absolute-pixel-unit position/scale, s = continuous refined level. `is` is
++// carried as-is from the coarse scan through refinement (VLFeat never changes
++// it during Newton iteration, only x/y can relocate -- verified directly
++// against sift.c:1267-1427) so it's available as a first-class field for
++// orientation/descriptor, never re-derived from sigma.
++
++// Packed scratch for the VLFeat pipeline's kernel I/O (see VLFeatKp in
++// cudaSift.h): grow-only, with pinned host memory, reused across octaves and
++// images; owned through SiftScratch. 20 B/row for keypoints and 512 B/row for
++// descriptors.
++struct PackedScratch {
++  VLFeatKp *h_kps = nullptr, *d_kps = nullptr;
++  VLFeatOri *h_ori = nullptr, *d_ori = nullptr;
++  float *h_desc = nullptr, *d_desc = nullptr;
++  int cap = 0;
++  int device = -1;  // where the d_* buffers live
++  PackedScratch() = default;
++  PackedScratch(const PackedScratch &) = delete;
++  PackedScratch &operator=(const PackedScratch &) = delete;
++  // Errors are ignored: this runs from destructors.
++  ~PackedScratch() {
++    ScopedCudaDeviceNoThrow scoped(device);
++    Release(/*check=*/false);
++  }
++  // Frees every buffer and nulls it, so a throw while regrowing leaves an
++  // empty scratch (cap 0) rather than freed pointers behind an old cap.
++  void Release(bool check) {
++    cap = 0;
++    FreeHost(&h_kps, check); FreeDevice(&d_kps, check);
++    FreeHost(&h_ori, check); FreeDevice(&d_ori, check);
++    FreeHost(&h_desc, check); FreeDevice(&d_desc, check);
++  }
++
++ private:
++  template <typename T> static void FreeHost(T **p, bool check) {
++    T *const old = *p;
++    *p = nullptr;
++    if (!old) return;
++    const cudaError_t err = cudaFreeHost(old);
++    if (check) safeCall(err);
++  }
++  template <typename T> static void FreeDevice(T **p, bool check) {
++    T *const old = *p;
++    *p = nullptr;
++    if (!old) return;
++    const cudaError_t err = cusiftFree(old);
++    if (check) safeCall(err);
++  }
++};
++
++SiftScratch::SiftScratch() : packed_(new PackedScratch) {}
++
++SiftScratch::~SiftScratch() = default;
++
++void SiftScratch::Release()
++{
++  ScopedCudaDeviceNoThrow scoped(packed_->device);
++  packed_->Release(/*check=*/false);
++}
++
++PackedScratch &SiftScratch::Get(int n)
++{
++  PackedScratch &p = *packed_;
++  const int device = cusiftCurrentDevice();
++  if (p.device != device) {
++    if (p.cap > 0) {
++      ScopedCudaDevice previous(p.device);
++      p.Release(/*check=*/true);
++    }
++    p.device = device;
++  }
++  if (n > p.cap) {
++    p.Release(/*check=*/true);
++    safeCall(cudaMallocHost((void **)&p.h_kps, (size_t)n * sizeof(VLFeatKp)));
++    safeCall(cusiftMallocAsync((void **)&p.d_kps, (size_t)n * sizeof(VLFeatKp)));
++    safeCall(cudaMallocHost((void **)&p.h_ori, (size_t)n * sizeof(VLFeatOri)));
++    safeCall(cusiftMallocAsync((void **)&p.d_ori, (size_t)n * sizeof(VLFeatOri)));
++    safeCall(cudaMallocHost((void **)&p.h_desc, (size_t)n * 128 * sizeof(float)));
++    safeCall(cusiftMallocAsync((void **)&p.d_desc, (size_t)n * 128 * sizeof(float)));
++    p.cap = n;
++  }
++  return p;
++}
++
++// Candidates and refined keypoints are appended on the GPU through atomic
++// counters, so their order depends on thread scheduling and changes from run
++// to run. Sort each octave's keypoints into a fixed order: by integer location
++// (level, row, column), the order VLFeat's own raster scan produces, with the
++// refined values as a tie-break for the rare candidates that converge to the
++// same location. Every later stage processes keypoints in this order, which
++// makes the extractor's output order reproducible.
++static void SortOctaveKeypoints(std::vector<DetectedKeypoint> &kps, size_t begin)
++{
++  std::sort(kps.begin() + begin, kps.end(),
++            [](const DetectedKeypoint &a, const DetectedKeypoint &b) {
++              if (a.is != b.is) return a.is < b.is;
++              if (a.iy != b.iy) return a.iy < b.iy;
++              if (a.ix != b.ix) return a.ix < b.ix;
++              if (a.s != b.s) return a.s < b.s;
++              if (a.y != b.y) return a.y < b.y;
++              return a.x < b.x;
++            });
++}
++
++// Full detection pipeline for one octave, on the GPU: DoG cube -> coarse
++// extrema scan -> Newton refinement + edge test; then the survivors are sorted
++// on the host so their order does not depend on scheduling.
++static void DetectOctaveVLFeat(VLFeatOctaveBuffers &oct,
++                               double peakThresh, double edgeThresh, int numScales,
++                               std::vector<DetectedKeypoint> &out)
++{
++  const size_t outBegin = out.size();
++  const int s_min = -1, s_max = numScales + 1;
++  int w = oct.width, h = oct.height, p = oct.pitch;
++  int nDogLevels = oct.nLevels - 1;
++
++  // The extrema scan visits the interior [1, w-2] x [1, h-2], as VLFeat's
++  // does, so an octave narrower than 3 px holds no candidates. Return before
++  // launching the empty grid that would otherwise fail.
++  if (w < 3 || h < 3) return;
++
++  CudaImage dogCombined;
++  dogCombined.Allocate(w, h*nDogLevels, iAlignUp(w, 128));
++  int dp = dogCombined.pitch;
++  {
++  for (int i = 0; i < nDogLevels; i++) {
++    CudaImage a = LevelView(oct.gauss, i, w, h, p);
++    CudaImage b = LevelView(oct.gauss, i+1, w, h, p);
++    CudaImage d = LevelView(dogCombined, i, w, h, dp);
++    dim3 threads(16, 16);
++    dim3 blocks(iDivUp(w, 16), iDivUp(h, 16));
++    ComputeDogPlaneKernel<<<blocks, threads>>>(a.d_data, b.d_data, w, p, h, d.d_data);
++    checkMsg("ComputeDogPlaneKernel() execution failed\n");
++  }
++  }
++  // The extrema kernel counts every extremum, including those past the
++  // buffer's capacity, so on overflow the scan reruns with room for all of
++  // them; keeping the first `capacity` would keep a scheduling-dependent
++  // subset. The count does not depend on scheduling, so this runs at most
++  // twice.
++  PoolBuffer<int> d_CandX, d_CandY, d_CandS;
++  PoolBuffer<unsigned int> d_CandCount;
++  d_CandCount.Reset(1);
++  unsigned int candCount = 0;
++  for (unsigned int capacity = 200000;; capacity = candCount) {
++    d_CandX.Reset(capacity);
++    d_CandY.Reset(capacity);
++    d_CandS.Reset(capacity);
++    safeCall(cudaMemset(d_CandCount.get(), 0, sizeof(unsigned int)));
++    dim3 threads(16, 16, 1);
++    dim3 blocks(std::max(iDivUp(w-2, 16), 1), std::max(iDivUp(h-2, 16), 1),
++                std::max(nDogLevels-2, 1));
++    FindDogExtremaKernel<<<blocks, threads>>>(dogCombined.d_data, w, dp, h, nDogLevels,
++        static_cast<float>(0.8 * peakThresh), d_CandX.get(), d_CandY.get(), d_CandS.get(), (int)capacity,
++        d_CandCount.get());
++    checkMsg("FindDogExtremaKernel() execution failed\n");
++    safeCall(cudaMemcpy(&candCount, d_CandCount.get(), sizeof(unsigned int),
++                        cudaMemcpyDeviceToHost));
++    if (candCount <= capacity) break;
++  }
++
++  const float sigmak = std::pow(2.0f, 1.0f/numScales);
++  const float sigma0 = 1.6f*sigmak;
++
++  {
++    // Refine every candidate on the GPU, straight out of the pitched DoG
++    // buffer, and bring back only the survivors.
++    std::vector<DetectedKeypoint> accepted;
++    if (candCount > 0) {
++      PoolBuffer<DetectedKeypoint> d_Kp;
++      PoolBuffer<unsigned int> d_KpCount;
++      d_Kp.Reset(candCount);
++      d_KpCount.Reset(1);
++      safeCall(cudaMemset(d_KpCount.get(), 0, sizeof(unsigned int)));
++      int threadsR = 128, blocksR = iDivUp((int)candCount, threadsR);
++      RefineKeypointsKernel<<<blocksR, threadsR>>>(dogCombined.d_data, w, h, dp, (size_t)h*dp,
++          nDogLevels, s_min, s_max, d_CandX.get(), d_CandY.get(), d_CandS.get(),
++          candCount, peakThresh, edgeThresh, d_Kp.get(), d_KpCount.get());
++      checkMsg("RefineKeypointsKernel() execution failed\n");
++      unsigned int nAcc = 0;
++      safeCall(cudaMemcpy(&nAcc, d_KpCount.get(), sizeof(unsigned int),
++                          cudaMemcpyDeviceToHost));
++      accepted.resize(nAcc);
++      if (nAcc)
++        safeCall(cudaMemcpy(accepted.data(), d_Kp.get(),
++                            (size_t)nAcc*sizeof(DetectedKeypoint),
++                            cudaMemcpyDeviceToHost));
++    }
++    out.reserve(out.size() + accepted.size());
++    for (DetectedKeypoint kp : accepted) {
++      kp.sigma = sigma0 * std::pow(sigmak, kp.s);
++      out.push_back(kp);
++    }
++    SortOctaveKeypoints(out, outBegin);
++  }
++}
++
++// Full pipeline: detect -> orient -> descriptor, one pass per octave, with
++// is/x/y/sigma threaded natively throughout. Each keypoint is expanded into up to
++// `maxNumOrientations` rows (COLMAP default 2), one per surviving angle -- mirrors COLMAP's own
++// `SiftCPUFeatureExtractor::Extract` orientation-expansion loop
++// (sift.cc:210-286), not something invented here. Output x/y/sigma are
++// ABSOLUTE image coordinates, orientation in RADIANS (VLFeat convention),
++// descriptor already UBC-ordered + L2/clamp/L2-normalized. No +0.5 applied --
++// that's the output/DB-boundary's job, same rule as detection.
++void ExtractSiftFullVLFeat(SiftScratch &scratch, CudaImage &img, int numOctaves, double peakThresh, double edgeThresh,
++                           int maxNumOrientations, int firstOctave, int maxNumFeatures,
++                           bool computeDescriptors,
++                           std::vector<float> &outX, std::vector<float> &outY,
++                           std::vector<float> &outSigma, std::vector<float> &outOrientation,
++                           std::vector<std::array<float, 128>> &outDescriptors)
++{
++  const int numScales = NUM_SCALES;
++  // firstOctave (VLFeat's o_min) must be 0 or -1. COLMAP's shipping default
++  // is -1 (SiftExtractionOptions::first_octave, sift.h:46), i.e. the image is
++  // 2x-upsampled and an extra finer octave -1 is scanned -- which roughly
++  // doubles the keypoint count vs o_min=0, so it is required for parity with
++  // a default-configured COLMAP.
++  if (firstOctave != 0 && firstOctave != -1) {
++    throw std::invalid_argument("cusift: firstOctave must be 0 or -1, got " +
++                                std::to_string(firstOctave));
++  }
++  CudaImage img01;
++  img01.Allocate(img.width, img.height, iAlignUp(img.width, 128));
++  {
++    dim3 threads(16, 16);
++    dim3 blocks(iDivUp(img.width, 16), iDivUp(img.height, 16));
++    ScaleImageKernel<<<blocks, threads>>>(img01.d_data, img.d_data,
++        img.width, img01.pitch, img.pitch, img.height, 1.0f/255.0f);
++    checkMsg("ScaleImageKernel() execution failed\n");
++  }
++
++  outX.clear(); outY.clear(); outSigma.clear(); outOrientation.clear(); outDescriptors.clear();
++  std::vector<VLFeatOctaveBuffers> octaves(numOctaves);
++  // Per-octave staging: detection+orientation runs for every octave first,
++  // then max_num_features decides which whole DOG levels survive, and only
++  // then are descriptors computed (the octave gradient buffers stay alive in
++  // `octaves` for the whole function, so the second pass can still use them).
++  std::vector<std::vector<int>> levelKpCount(numOctaves, std::vector<int>(numScales, 0));
++  std::vector<std::vector<char>> keepLevel(numOctaves, std::vector<char>(numScales, 1));
++  std::vector<std::vector<VLFeatKp>> pendingRows(numOctaves);
++  std::vector<std::vector<int>> pendingLevel(numOctaves);
++  std::vector<float> pendingXper(numOctaves, 1.0f);
++  CudaImage prevTopLevel;
++  for (int oi = 0; oi < numOctaves; oi++) {
++    int vo = firstOctave + oi;   // TRUE VLFeat octave index (may be -1)
++    {
++      if (oi == 0 && vo == -1) {
++        CudaImage img2x;
++        img2x.Allocate(2 * img01.width, 2 * img01.height,
++                       iAlignUp(2 * img01.width, 128));
++        Upsample2x(img2x, img01);
++        BuildVLFeatOctave(octaves[oi], nullptr, &img2x, 1.0f, numScales);
++      } else if (oi == 0) {
++        BuildVLFeatOctave(octaves[oi], nullptr, &img01, 0.5f, numScales);
++      } else {
++        VLFeatOctaveBuffers &prev = octaves[oi-1];
++        prevTopLevel = LevelView(prev.gauss, numScales, prev.width, prev.height, prev.pitch);
++        BuildVLFeatOctave(octaves[oi], &prevTopLevel, nullptr, 0.0f, numScales);
++      }
++    }
++    // xper = 2^o, so octave -1 (upsampled) maps back with 0.5 -- positions
++    // and sigmas in the upsampled frame are HALVED to original image units.
++    float xper = std::pow(2.0f, (float)vo);
++    VLFeatOctaveBuffers &oct = octaves[oi];
++
++    std::vector<DetectedKeypoint> localKps;
++    DetectOctaveVLFeat(oct, peakThresh, edgeThresh, numScales, localKps);
++    int n = (int)localKps.size();
++    if (n == 0) continue;
++
++    // Orientation pass. Packed I/O: 20 B/row in, 20 B/row out, with an
++    // explicit keypoint count.
++    PackedScratch &pk = scratch.Get(n);
++    for (int i = 0; i < n; i++) {
++      pk.h_kps[i].x = localKps[i].x;
++      pk.h_kps[i].y = localKps[i].y;
++      pk.h_kps[i].sigma = localKps[i].sigma;
++      pk.h_kps[i].ori = 0.0f;  // unread here; per-angle rows built below
++      pk.h_kps[i].level = localKps[i].is;
++    }
++    safeCall(cudaMemcpy(pk.d_kps, pk.h_kps, sizeof(VLFeatKp)*n, cudaMemcpyHostToDevice));
++
++    const size_t levelStride = (size_t)oct.height * oct.pitch;
++    {
++      dim3 blocks(512), threads(256);
++      ComputeOrientationsVLFeat<<<blocks, threads>>>(
++          oct.gradMag.d_data, oct.gradAng.d_data,
++          oct.width, oct.pitch, oct.height, levelStride,
++          pk.d_kps, pk.d_ori, n);
++      checkMsg("ComputeOrientationsVLFeat() execution failed\n");
++    }
++    {
++      safeCall(cudaMemcpy(pk.h_ori, pk.d_ori, sizeof(VLFeatOri)*n, cudaMemcpyDeviceToHost));
++    }
++
++    // Expand: one descriptor-kernel input row per surviving angle, capped at
++    // maxNumOrientations, matching COLMAP's own per-DOG-level expansion.
++    // Rows are VLFeatKp (20 B), reserved up front; angles stay in RADIANS.
++    std::vector<VLFeatKp> &expanded = pendingRows[oi];
++    std::vector<int> &expandedLevel = pendingLevel[oi];
++    const int maxRowsPerKp = std::min(maxNumOrientations, kMaxVLFeatOrientations);
++    expanded.reserve((size_t)n * maxRowsPerKp);
++    expandedLevel.reserve((size_t)n * maxRowsPerKp);
++    for (int i = 0; i < n; i++) {
++      const VLFeatOri &op = pk.h_ori[i];
++      int count = std::min(op.count, maxNumOrientations);
++      for (int a = 0; a < count; a++) {
++        VLFeatKp p;
++        p.x = localKps[i].x;
++        p.y = localKps[i].y;
++        p.sigma = localKps[i].sigma;
++        p.ori = op.angles[a];
++        p.level = localKps[i].is;
++        expanded.push_back(p);
++        expandedLevel.push_back(localKps[i].is);
++      }
++    }
++    // Per-(octave,level) pre-orientation keypoint counts, for COLMAP's
++    // max_num_features enforcement applied after all octaves (below).
++    for (int i = 0; i < n; i++) levelKpCount[oi][localKps[i].is]++;
++    pendingXper[oi] = xper;
++  }
++
++  // COLMAP's max_num_features enforcement is LEVEL-GRANULAR, not per-keypoint:
++  // it walks DOG levels from the coarsest backwards, accumulating keypoint
++  // counts, and as soon as the running total exceeds max_num_features it drops
++  // every FINER level entirely (sift.cc:292-315, `first_level_to_keep`). It is
++  // NOT a "top-N strongest/largest" selection -- reproducing it as one would
++  // give a different keypoint set. Levels are ordered ascending-sigma by
++  // (octave, level), which is exactly the flat order below since
++  // sigma = sigma0*2^(s/S)*2^o is monotonic in that ordering.
++  int firstKeepFlat = 0;
++  {
++    std::vector<std::pair<int,int>> flat;   // (octaveIdx, level), ascending sigma
++    for (int oi = 0; oi < numOctaves; oi++)
++      for (int lev = 0; lev < numScales; lev++) flat.push_back({oi, lev});
++    long long acc = 0;
++    for (int k = (int)flat.size() - 1; k >= 0; k--) {
++      acc += levelKpCount[flat[k].first][flat[k].second];
++      if (acc > maxNumFeatures) { firstKeepFlat = k; break; }
++    }
++    for (int k = 0; k < (int)flat.size(); k++)
++      keepLevel[flat[k].first][flat[k].second] = (k >= firstKeepFlat) ? 1 : 0;
++  }
++
++  for (int oi = 0; oi < numOctaves; oi++) {
++    if (pendingRows[oi].empty()) continue;
++    VLFeatOctaveBuffers &oct = octaves[oi];
++    float xper = pendingXper[oi];
++    const size_t levelStride = (size_t)oct.height * oct.pitch;
++    // Count first, then copy the surviving rows straight into the descriptor
++    // input buffer -- an intermediate `expanded` vector here was a second full
++    // copy of the same data.
++    int m = 0;
++    for (size_t i = 0; i < pendingRows[oi].size(); i++)
++      if (keepLevel[oi][pendingLevel[oi][i]]) m++;
++    if (m == 0) continue;
++    if (!computeDescriptors) {
++      // The descriptor kernel's last step, done here: octave to image
++      // coordinates. xper is a power of two, so the multiply is exact on host
++      // and device alike.
++      for (size_t i = 0; i < pendingRows[oi].size(); i++) {
++        if (!keepLevel[oi][pendingLevel[oi][i]]) continue;
++        const VLFeatKp &kp = pendingRows[oi][i];
++        outX.push_back(kp.x * xper);
++        outY.push_back(kp.y * xper);
++        outSigma.push_back(kp.sigma * xper);
++        outOrientation.push_back(kp.ori);
++      }
++      continue;
++    }
++
++    PackedScratch &pk = scratch.Get(m);
++    for (size_t i = 0, k = 0; i < pendingRows[oi].size(); i++)
++      if (keepLevel[oi][pendingLevel[oi][i]]) pk.h_kps[k++] = pendingRows[oi][i];
++    safeCall(cudaMemcpy(pk.d_kps, pk.h_kps, sizeof(VLFeatKp)*m, cudaMemcpyHostToDevice));
++
++    {
++      // 1D, 256 threads: see the launch requirements at the kernel.
++      dim3 blocks(512), threads(256);
++      ExtractSiftDescriptorsVLFeat<<<blocks, threads>>>(
++          oct.gradMag.d_data, oct.gradAng.d_data,
++          oct.width, oct.pitch, oct.height, levelStride,
++          pk.d_kps, pk.d_desc, m, xper, 3.0f /*magnif*/);
++      checkMsg("ExtractSiftDescriptorsVLFeat() execution failed\n");
++    }
++    {
++      safeCall(cudaMemcpy(pk.h_kps, pk.d_kps, sizeof(VLFeatKp)*m, cudaMemcpyDeviceToHost));
++      safeCall(cudaMemcpy(pk.h_desc, pk.d_desc, sizeof(float)*128*m, cudaMemcpyDeviceToHost));
++    }
++    for (int i = 0; i < m; i++) {
++      outX.push_back(pk.h_kps[i].x);
++      outY.push_back(pk.h_kps[i].y);
++      outSigma.push_back(pk.h_kps[i].sigma);
++      outOrientation.push_back(pk.h_kps[i].ori);   // radians throughout now
++      std::array<float, 128> desc;
++      std::copy(pk.h_desc + (size_t)i*128, pk.h_desc + (size_t)i*128 + 128, desc.begin());
++      outDescriptors.push_back(desc);
++    }
++  }
++}
++
+diff --git a/src/thirdparty/cusift/src/cudautils.h b/src/thirdparty/cusift/src/cudautils.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..4eef48b4ea804bad87173b3a4987f87cdc141620
+--- /dev/null
++++ b/src/thirdparty/cusift/src/cudautils.h
+@@ -0,0 +1,159 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2017 Mårten Björkman (CudaSift; see ../LICENSE.CudaSift)
++// Copyright (c) 2026 Yonatan Simson (see ../LICENSE)
++
++#ifndef CUDAUTILS_H
++#define CUDAUTILS_H
++
++#include <cstdint>
++#include <cstdio>
++#include <stdexcept>
++#include <string>
++
++#include "cusift_device.h"
++
++#define safeCall(err)       __safeCall(err, __FILE__, __LINE__)
++#define checkMsg(msg)       __checkMsg(msg, __FILE__, __LINE__)
++
++// CUDA errors are reported as exceptions, never by ending the process. The
++// extractor turns them into a failed image, as SiftGPU does, since an exception
++// ending an extraction worker would stall COLMAP; the matcher's propagate to
++// the matching controller. Out-of-memory is thrown as cusift::OutOfMemoryError,
++// after which the extractor also releases unused pool memory.
++[[noreturn]] inline void __throwCudaError(const char *what, cudaError_t err,
++                                          const char *file, const int line)
++{
++  const std::string message = std::string("cusift: ") + what + ": " +
++                              cudaGetErrorString(err) + " (" + file + ":" +
++                              std::to_string(line) + ")";
++  if (err == cudaErrorMemoryAllocation) throw cusift::OutOfMemoryError(message);
++  throw std::runtime_error(message);
++}
++
++inline void __safeCall(cudaError err, const char *file, const int line)
++{
++  if (cudaSuccess != err) {
++    // A failed call also sets the thread's last error; clear it, or the next
++    // checkMsg would report this already-thrown failure again.
++    (void)cudaGetLastError();
++    __throwCudaError("CUDA runtime API error", err, file, line);
++  }
++}
++
++inline void __checkMsg(const char *errorMessage, const char *file, const int line)
++{
++  cudaError_t err = cudaGetLastError();
++  if (cudaSuccess != err) __throwCudaError(errorMessage, err, file, line);
++}
++
++// Every buffer in the VLFeat path is allocated per image and freed at the end
++// of it, and cudaMalloc/cudaFree are both device-synchronizing. Routing those
++// through a stream-ordered memory pool with an unbounded release threshold
++// makes every allocation after the first image a pool hit: no driver call, no
++// sync, memory stays resident. Sizes and pitches are unchanged (see
++// cusiftMallocPitch).
++//
++// The pool is cusift's own, one per device (cusift_device.cu), not the
++// device's default pool: the unbounded release threshold must not change how
++// other cudaMallocAsync users in the process get their memory back.
++// cusift::ReleaseUnusedMemory() hands what cusift no longer uses back to the
++// driver. Falls back to the default pool, with its settings untouched, on a
++// device that cannot create one; ReleaseUnusedMemory then leaves it alone.
++cudaMemPool_t cusiftMemPool();
++
++// Creates the current device's pool if needed. Idempotent; safe to call
++// before any allocation.
++inline void cusiftInitMemPool() { (void)cusiftMemPool(); }
++
++// True for the allocation cusift::FailAllocationForTesting picked.
++bool cusiftTakeInjectedAllocationFailure();
++
++// Stream-ordered allocation from cusift's pool on the legacy default stream,
++// which is where the whole pipeline runs. Free with cusiftFree.
++template <typename T>
++inline cudaError_t cusiftMallocAsync(T **ptr, size_t bytes)
++{
++  if (cusiftTakeInjectedAllocationFailure()) return cudaErrorMemoryAllocation;
++  return cudaMallocFromPoolAsync((void **)ptr, bytes, cusiftMemPool(), 0);
++}
++
++// Pool-backed replacement for cudaMallocPitch. `pitchFloats` is computed, not
++// queried: cudaMallocPitch pads rows to a 512-byte multiple, i.e. exactly
++// iAlignUp(width, 128) floats, so every pitch in the pipeline is unchanged and
++// the pitch-equality assertions in BuildVLFeatOctave still hold by
++// construction. Allocations are stream-ordered on the legacy default stream,
++// which is where the whole pipeline already runs.
++inline cudaError_t cusiftMallocPitch(float **ptr, int *pitchFloats, int width, int height)
++{
++  int p = (width % 128) ? (width - width % 128 + 128) : width;
++  *pitchFloats = p;
++  return cusiftMallocAsync((void **)ptr, (size_t)p * height * sizeof(float));
++}
++
++inline cudaError_t cusiftFree(void *ptr) { return cudaFreeAsync(ptr, 0); }
++
++// The calling thread's current device.
++inline int cusiftCurrentDevice() {
++  int device = 0;
++  safeCall(cudaGetDevice(&device));
++  return device;
++}
++
++// Makes `device` current for the lifetime of the object, then restores the
++// previous one. For freeing a per-thread holder's buffers on the device they
++// were allocated on after the thread has moved to another.
++class ScopedCudaDevice {
++ public:
++  explicit ScopedCudaDevice(int device) : previous_(cusiftCurrentDevice()) {
++    safeCall(cudaSetDevice(device));
++  }
++  ~ScopedCudaDevice() { cudaSetDevice(previous_); }
++  ScopedCudaDevice(const ScopedCudaDevice &) = delete;
++  ScopedCudaDevice &operator=(const ScopedCudaDevice &) = delete;
++
++ private:
++  const int previous_;
++};
++
++// As ScopedCudaDevice, for destructors: never throws, and does nothing for
++// device -1 (nothing was allocated).
++class ScopedCudaDeviceNoThrow {
++ public:
++  explicit ScopedCudaDeviceNoThrow(int device) {
++    if (device < 0 || cudaGetDevice(&previous_) != cudaSuccess) return;
++    if (cudaSetDevice(device) != cudaSuccess) previous_ = -1;
++  }
++  ~ScopedCudaDeviceNoThrow() {
++    if (previous_ >= 0) cudaSetDevice(previous_);
++  }
++  ScopedCudaDeviceNoThrow(const ScopedCudaDeviceNoThrow &) = delete;
++  ScopedCudaDeviceNoThrow &operator=(const ScopedCudaDeviceNoThrow &) = delete;
++
++ private:
++  int previous_ = -1;
++};
++
++// Owns one allocation from cusift's pool, so a throw between allocation and
++// use cannot leak it.
++template <typename T>
++class PoolBuffer {
++ public:
++  PoolBuffer() = default;
++  PoolBuffer(const PoolBuffer &) = delete;
++  PoolBuffer &operator=(const PoolBuffer &) = delete;
++  ~PoolBuffer() { if (ptr_) cusiftFree(ptr_); }
++  // Replaces the allocation with one of `count` elements.
++  void Reset(size_t count) {
++    T *const old = ptr_;
++    ptr_ = nullptr;
++    if (old) safeCall(cusiftFree(old));
++    safeCall(cusiftMallocAsync(&ptr_, count * sizeof(T)));
++  }
++  T *get() const { return ptr_; }
++
++ private:
++  T *ptr_ = nullptr;
++};
++
++#endif
++
+diff --git a/src/thirdparty/cusift/src/cusift_device.cu b/src/thirdparty/cusift/src/cusift_device.cu
+new file mode 100644
+index 0000000000000000000000000000000000000000..276501f591cb4e0d56ac7faf939fd2aefbbd53b1
+--- /dev/null
++++ b/src/thirdparty/cusift/src/cusift_device.cu
+@@ -0,0 +1,124 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 Yonatan Simson (see ../LICENSE)
++
++// COLMAP-added shim (not upstream cusift) -- see ../README.md.
++
++#include "cusift_device.h"
++
++#include <atomic>
++#include <cstdint>
++#include <mutex>
++#include <vector>
++
++#include <cuda_runtime.h>
++
++#include "cudautils.h"
++
++namespace {
++
++struct DevicePool {
++  cudaMemPool_t pool = nullptr;
++  // False when the device could not create one and the default pool is used.
++  bool owned = false;
++};
++
++std::atomic<bool> failPoolCreationForTesting{false};
++// Allocations left until the injected failure; 0 when none is armed.
++std::atomic<int> allocationsUntilFailure{0};
++
++DevicePool CreateDevicePool(int dev)
++{
++  cudaMemPoolProps props = {};
++  props.allocType = cudaMemAllocationTypePinned;
++  props.location.type = cudaMemLocationTypeDevice;
++  props.location.id = dev;
++  DevicePool result;
++  if (!failPoolCreationForTesting) {
++    result.owned = cudaMemPoolCreate(&result.pool, &props) == cudaSuccess;
++    if (!result.owned) cudaGetLastError();   // clear the error
++  }
++  if (result.owned) {
++    uint64_t threshold = UINT64_MAX;   // keep memory for reuse across images
++    safeCall(cudaMemPoolSetAttribute(result.pool, cudaMemPoolAttrReleaseThreshold, &threshold));
++  } else {
++    // Use the default pool as is.
++    safeCall(cudaDeviceGetDefaultMemPool(&result.pool, dev));
++  }
++  return result;
++}
++
++// One pool per device, created on first use and kept for the process
++// lifetime (see cusiftMemPool in cudautils.h).
++DevicePool CurrentDevicePool()
++{
++  int dev = 0;
++  safeCall(cudaGetDevice(&dev));
++  static std::mutex mutex;
++  static std::vector<DevicePool> pools;
++  std::lock_guard<std::mutex> lock(mutex);
++  if (dev >= (int)pools.size()) pools.resize(dev + 1);
++  if (pools[dev].pool == nullptr) pools[dev] = CreateDevicePool(dev);
++  return pools[dev];
++}
++
++}  // namespace
++
++cudaMemPool_t cusiftMemPool() { return CurrentDevicePool().pool; }
++
++bool cusiftTakeInjectedAllocationFailure()
++{
++  // A plain load first: no shared write on the normal path.
++  return allocationsUntilFailure.load(std::memory_order_relaxed) > 0 &&
++         allocationsUntilFailure.fetch_sub(1) == 1;
++}
++
++namespace cusift {
++
++int CurrentDevice() { return cusiftCurrentDevice(); }
++
++void InitMemoryPool() { cusiftInitMemPool(); }
++
++void FailPoolCreationForTesting() { failPoolCreationForTesting = true; }
++
++void FailAllocationForTesting(int n) { allocationsUntilFailure = n; }
++
++void ReleaseUnusedMemory() {
++  const DevicePool devicePool = CurrentDevicePool();
++  // The default pool is shared with the rest of the process: leave it alone.
++  if (!devicePool.owned) return;
++  // Lets the stream-ordered frees already queued complete, so their memory
++  // counts as unused. Errors are ignored: this runs from destructors.
++  if (cudaStreamSynchronize(0) != cudaSuccess) {
++    cudaGetLastError();
++    return;
++  }
++  cudaMemPoolTrimTo(devicePool.pool, 0);
++}
++
++void ReleaseUnusedMemoryOnDevice(int device) {
++  ScopedCudaDeviceNoThrow scoped(device);
++  // Never trim another device's pool: skip if the switch failed.
++  int current = -1;
++  if (cudaGetDevice(&current) != cudaSuccess || current != device) {
++    cudaGetLastError();
++    return;
++  }
++  try {
++    ReleaseUnusedMemory();
++  } catch (const std::exception &) {
++    // Destructors call this; a failed trim only keeps memory cached.
++  }
++}
++
++MemoryPoolUsage GetMemoryPoolUsage() {
++  const DevicePool devicePool = CurrentDevicePool();
++  if (!devicePool.owned) return {};
++  cudaMemPool_t pool = devicePool.pool;
++  uint64_t used = 0;
++  uint64_t reserved = 0;
++  safeCall(cudaMemPoolGetAttribute(pool, cudaMemPoolAttrUsedMemCurrent, &used));
++  safeCall(cudaMemPoolGetAttribute(pool, cudaMemPoolAttrReservedMemCurrent, &reserved));
++  return {static_cast<std::size_t>(used), static_cast<std::size_t>(reserved)};
++}
++
++}  // namespace cusift
+diff --git a/src/thirdparty/cusift/src/cusift_device.h b/src/thirdparty/cusift/src/cusift_device.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..09fddcebfd18ccfe96582dcd913b8eb08a3478b3
+--- /dev/null
++++ b/src/thirdparty/cusift/src/cusift_device.h
+@@ -0,0 +1,68 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 Yonatan Simson (see ../LICENSE)
++
++// COLMAP-added shim (not upstream cusift) -- see ../README.md.
++//
++// Lets COLMAP-side code initialise and release cusift's memory pool without
++// including <cuda_runtime.h> or cudautils.h. Device selection is COLMAP's
++// (colmap::SetBestCudaDevice); these functions act on the calling thread's
++// current device.
++
++#ifndef CUSIFT_DEVICE_H
++#define CUSIFT_DEVICE_H
++
++#include <cstddef>
++#include <stdexcept>
++
++namespace cusift {
++
++// The calling thread's current device, for a caller that must come back to it
++// (colmap::SetBestCudaDevice) from another thread.
++int CurrentDevice();
++
++// Creates cusift's own stream-ordered memory pool on the calling thread's
++// current device, whose unbounded release threshold turns cusift's per-image
++// allocations into pool hits. The device's default pool is left untouched.
++// Idempotent per device.
++void InitMemoryPool();
++
++// Returns the memory cusift's pool on the current device holds but no longer
++// uses to the driver, after the work already queued on the device has
++// finished. Memory still in use, by this or another thread, is not touched.
++// Does nothing on a device that fell back to its default pool, which other
++// code in the process shares.
++void ReleaseUnusedMemory();
++
++// As ReleaseUnusedMemory, on `device` instead of the current device, which it
++// restores. Never throws, so destructors may call it.
++void ReleaseUnusedMemoryOnDevice(int device);
++
++// Bytes of cusift's pool on the current device that are allocated (in use)
++// and reserved from the driver (in use or held for reuse). Diagnostics.
++// Zeros on a device that fell back to its default pool.
++struct MemoryPoolUsage {
++  std::size_t used = 0;
++  std::size_t reserved = 0;
++};
++MemoryPoolUsage GetMemoryPoolUsage();
++
++// Thrown when a CUDA runtime call reports cudaErrorMemoryAllocation (device or
++// pinned host memory). Unlike other CUDA errors, it depends on the image, so a
++// caller may skip the image and go on.
++class OutOfMemoryError : public std::runtime_error {
++ public:
++  using std::runtime_error::runtime_error;
++};
++
++// Test only: the `n`-th next allocation from cusift's pool, on any thread,
++// fails as if the device were out of memory. 0 disarms it.
++void FailAllocationForTesting(int n);
++
++// Test only: devices whose pool is created after this call fall back to their
++// default pool, as on a device that cannot create one. Call it before any
++// cusift work in the process.
++void FailPoolCreationForTesting();
++
++}  // namespace cusift
++
++#endif  // CUSIFT_DEVICE_H
+diff --git a/src/thirdparty/cusift/src/fast_expn.h b/src/thirdparty/cusift/src/fast_expn.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..e28f2a6918d59015318391ddbd376395196f361f
+--- /dev/null
++++ b/src/thirdparty/cusift/src/fast_expn.h
+@@ -0,0 +1,134 @@
++// SPDX-License-Identifier: MIT AND BSD-2-Clause
++// Copyright (c) 2026 Yonatan Simson (see ../LICENSE)
++// Portions from VLFeat (BSD-2-Clause; see ../LICENSE.VLFeat)
++
++#pragma once
++
++// VLFeat's fast_expn (sift.c): exp(-x) by linear interpolation, in double, in
++// a 257-entry table of exp(-k * 25 / 256), and 0 from x = 25 on. VLFeat
++// returns 0 only above 25 and reads one entry past its table at exactly 25;
++// no kernel argument comes near 25.
++//
++// Why this table and not __expf: __expf is faster (the extraction kernels
++// take about 5 % less GPU time with it on ETH3D door) and closer to the true
++// exp. But cusift must reproduce COLMAP's VLFeat CPU backend, and VLFeat
++// weights its samples with this table, which differs from exp by up to about
++// 0.1 %. With __expf, the sample weights differ from VLFeat's by that much, so
++// an orientation whose peak is close to 0.8 times the highest peak can be kept
++// by one backend and dropped by the other, and the descriptors differ
++// slightly. With the table, the median orientation error against VLFeat on
++// door drops from 7e-6 to 7e-7 rad.
++#define CUSIFT_EXPN_SZ 256
++#define CUSIFT_EXPN_MAX 25.0
++
++// Defined, not declared, here: include this header from one .cu only
++// (cudaSiftD.cu, itself included into cudaSiftH.cu).
++__constant__ double d_ExpnTable[CUSIFT_EXPN_SZ + 1] = {
++    1.0, 0.9069606178873836, 0.8225775623986646,
++    0.7460454542533906, 0.676633846161729, 0.6136802511983586,
++    0.556583819812148, 0.5047996051229459, 0.45783336177161427,
++    0.4152368286818413, 0.3766034507108804, 0.3415644983552609,
++    0.30978554847668166, 0.2809632924589932, 0.2548226413322821,
++    0.23111410023442172, 0.2096113871510978, 0.19010927320679125,
++    0.17242162389375282, 0.15637962254382412, 0.14183015908734253,
++    0.1286343687209221, 0.11666630653668103, 0.10581174546314712,
++    0.09596708604499847, 0.08703836765622351, 0.07894037170939774,
++    0.07159580830181511, 0.0649345785355609, 0.05889310547086914,
++    0.05341372732716633, 0.048444147140314996, 0.04393693362340742,
++    0.03984906846716255, 0.0361415357592144, 0.03277894960357606,
++    0.02972921638615875, 0.026963228462898267, 0.0244545863469489,
++    0.02217934674340915, 0.02011579402674089, 0.018244232979788257,
++    0.01654680081623014, 0.01500729669234755, 0.013611027080910821,
++    0.01234466553138479, 0.011196125477957834, 0.010154444881433316,
++    0.00920968160396814, 0.008352818518081014, 0.0075756774442599355,
++    0.006870841095761506, 0.006231582285617883, 0.005651799720180069,
++    0.005125959766390257, 0.004649043636991176, 0.004216499489590926,
++    0.0038241989824012237, 0.003468397872002917, 0.0031457002770710523,
++    0.002853026266980875, 0.00258758246594991, 0.00234683539215249,
++    0.0021284872773466024, 0.0019304541362277093, 0.0017508458761963386,
++    0.0015879482577006087, 0.0014402065329773381, 0.0013062106070345731,
++    0.0011846815792471309, 0.001074459537113779, 0.0009744924856757053,
++    0.00088382630693505, 0.0008015956534429372, 0.0007270156891424473,
++    0.000659374598638456, 0.0005980267934003796, 0.0005423867500556189,
++    0.000491923421964374, 0.0004461551707380848, 0.0004046451693262645,
++    0.0003669972327972938, 0.0003328520370207935, 0.0003018836891614532,
++    0.0002737966172519944, 0.00024832274915834434, 0.00022521895401214571,
++    0.0002042647216908059, 0.00018526005819728775, 0.00016802357685246475,
++    0.0001523907670817597, 0.00013821242427280515, 0.00012535322571817655,
++    0.00011369043905153408, 0.00010311275085006726, 9.351920422304484e-05,
++    8.481823524646916e-05, 7.692679904725512e-05, 6.97695771959971e-05,
++    6.327825884342304e-05, 5.739088873946875e-05, 5.205127591225466e-05,
++    4.720845736320517e-05, 4.2816211659642766e-05, 3.88326177824266e-05,
++    3.5219655018134224e-05, 3.194284007702751e-05, 2.897089797333875e-05,
++    2.6275463526651657e-05, 2.38308106354094e-05, 2.1613606738648142e-05,
++    1.9602690122459233e-05, 1.777886794572054e-05, 1.6124733057388896e-05,
++    1.4624497856998555e-05, 1.3263843612676125e-05, 1.2029783798514364e-05,
++    1.0910540146952225e-05, 9.895430233164894e-06, 8.974765518532728e-06,
++    8.139758880082827e-06, 7.382440743334239e-06, 6.695583018091417e-06,
++    6.072630111204463e-06, 5.507636357859531e-06, 4.9952092742232995e-06,
++    4.530458089826352e-06, 4.108947068461804e-06, 3.726653172078671e-06,
++    3.3799276636004495e-06, 3.065461282193724e-06, 2.780252658608271e-06,
++    2.5215796691343987e-06, 2.2869734547703984e-06, 2.074194857630605e-06,
++    1.881213049695487e-06, 1.706186149929628e-06, 1.5474436447710716e-06,
++    1.403470444207476e-06, 1.272892421265093e-06, 1.1544632968947564e-06,
++    1.0470527450799744e-06, 9.496356046384146e-07, 8.612820947507156e-07,
++    7.811489408304491e-07, 7.084713260376593e-07, 6.425555916186095e-07,
++    5.827726164014074e-07, 5.285518122592676e-07, 4.793756782321617e-07,
++    4.347748613296249e-07, 3.943236768734181e-07, 3.576360456247403e-07,
++    3.24361808918615e-07, 2.941833866358965e-07, 2.668127461154957e-07,
++    2.419886530771396e-07, 2.1947417831657823e-07, 1.990544363763296e-07,
++    1.8053453460910078e-07, 1.6373771305908126e-07, 1.4850365740753147e-07,
++    1.3468696888087105e-07, 1.221557765175736e-07, 1.1079047854889171e-07,
++    1.0048260088074174e-07, 9.113376178172888e-08, 8.265473289595845e-08,
++    7.496458761863513e-08, 6.798992870627021e-08, 6.166418774955799e-08,
++    5.5926989822862745e-08, 5.072357724632501e-08, 4.600428696078536e-08,
++    4.172407652742239e-08, 3.784209422809149e-08, 3.432128916326245e-08,
++    3.1128057626204074e-08, 2.8231922378296127e-08, 2.5605241764368108e-08,
++    2.3222945891767137e-08, 2.10622973551624e-08, 1.9102674223365895e-08,
++    1.7325373216925327e-08, 1.571343119795212e-08, 1.4251463268425545e-08,
++    1.2925515931730584e-08, 1.172293391595559e-08, 1.0632239387868047e-08,
++    9.643022404747381e-09, 8.745841558511569e-09, 7.93213386385281e-09,
++    7.194133030325383e-09, 6.524795338347945e-09, 5.917732411656772e-09,
++    5.367150244568423e-09, 4.867793902108199e-09, 4.414897365204489e-09,
++    4.004138042255245e-09, 3.6315955129101957e-09, 3.293714110306081e-09,
++    2.987268984627597e-09, 2.709335324093662e-09, 2.4572604396041024e-09,
++    2.228638446613561e-09, 2.0212873025882135e-09, 1.833227980883329e-09,
++    1.6626655822703847e-09, 1.5079722038360346e-09, 1.3676714017481293e-09,
++    1.2404240995963874e-09, 1.125015807812341e-09, 1.0203450321865548e-09,
++    9.254127608502399e-10, 8.393129293816032e-10, 7.612237730328087e-10,
++    6.903999835404016e-10, 6.261655956612421e-10, 5.679075355407418e-10,
++    5.150697693369324e-10, 4.671479962529363e-10, 4.236848353264163e-10,
++    3.8426546003716083e-10, 3.485136390680831e-10, 3.1608814543136926e-10,
++    2.866794996873118e-10, 2.600070161720503e-10, 2.3581612404245766e-10,
++    2.138759375693553e-10, 1.9397705248914596e-10, 1.7592954738152924e-10,
++    1.595611709977995e-10, 1.447156982389987e-10, 1.312514390928464e-10,
++    1.1903988629825626e-10, 1.0796448883031038e-10, 9.791953949943383e-11,
++    8.880916604765457e-11, 8.054641611264403e-11, 7.305242732613794e-11,
++    6.625567462588725e-11, 6.009128759724014e-11, 5.450043132884139e-11,
++    4.94297448731349e-11, 4.483083195215416e-11, 4.0659799047731196e-11,
++    3.6876836467507136e-11, 3.344583838830227e-11, 3.03340582504162e-11,
++    2.751179621382936e-11, 2.495211569328646e-11, 2.2630586266780565e-11,
++    2.052505050367304e-11, 1.8615412486981054e-11, 1.6883446011420853e-11,
++    1.531262062658654e-11, 1.3887943864964021e-11,
++};
++
++// Copies the table into a kernel's shared memory: threads of a warp look up
++// different entries, which constant memory serves one address at a time.
++// For 1D blocks, as the kernels that use it require.
++__device__ __forceinline__ void LoadExpnTable(double* table) {
++  for (int i = threadIdx.x; i <= CUSIFT_EXPN_SZ; i += blockDim.x) {
++    table[i] = d_ExpnTable[i];
++  }
++  __syncthreads();
++}
++
++// `table` is the shared copy made by LoadExpnTable.
++__device__ __forceinline__ double FastExpn(const double* table, double x) {
++  if (x >= CUSIFT_EXPN_MAX) return 0.0;
++  x *= CUSIFT_EXPN_SZ / CUSIFT_EXPN_MAX;
++  const int i = (int)floor(x);
++  const double r = x - i;
++  const double a = table[i];
++  const double b = table[i + 1];
++  return a + r * (b - a);
++}
+diff --git a/src/thirdparty/cusift/src/matcher_gemm.cu b/src/thirdparty/cusift/src/matcher_gemm.cu
+new file mode 100644
+index 0000000000000000000000000000000000000000..1ff0032864b21dc5e980c5609e6f5a856cbaa554
+--- /dev/null
++++ b/src/thirdparty/cusift/src/matcher_gemm.cu
+@@ -0,0 +1,392 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 Yonatan Simson (see ../LICENSE)
++
++// matcher_gemm.cu — brute-force matcher built on one cuBLAS SGEMM per tile.
++//
++// sim = D1 (n1x128) * D2^T (128xn2) via cuBLAS SGEMM, tiled over n2 to bound
++// memory. After each tile, two lightweight kernels update running
++// best/second-best per query row (for matching) and best per target column
++// (for the mutual cross-check). The tile reductions dominate the cost, not the
++// GEMM.
++#include "matcher_gemm.h"
++
++#include <cublas_v2.h>
++#include <cuda_runtime.h>
++#include <cstdio>
++#include <cfloat>
++#include <stdexcept>
++#include <string>
++
++#include "cudautils.h"  // safeCall / checkMsg: throw on CUDA errors
++
++namespace {
++void CheckCublas(cublasStatus_t status, const char* what) {
++  if (status != CUBLAS_STATUS_SUCCESS) {
++    throw std::runtime_error(std::string("cusift: ") + what +
++                             " failed (cuBLAS status " +
++                             std::to_string(static_cast<int>(status)) + ")");
++  }
++}
++}  // namespace
++
++// Widens uint8 descriptors to float in place on the device. The uint8 buffer is
++// the actual upload target (4x less PCIe traffic than float32) and is retained
++// deliberately: row-major, 128 contiguous bytes per descriptor, so lda = 128.
++//
++// (An integer GEMM would need a signed-int8 correction or a custom kernel:
++// cuBLAS has no unsigned 8-bit GEMM and descriptor values reach 255.)
++__global__ void WidenU8(const unsigned char* __restrict__ src, int n, int dim,
++                        float* __restrict__ dst) {
++  const size_t total = (size_t)n * dim;
++  for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < total;
++       i += (size_t)gridDim.x * blockDim.x) {
++    dst[i] = (float)src[i];
++  }
++}
++
++// Per-descriptor squared norm, needed to rank by true distance rather than by
++// raw inner product (see the reduction-key note on RowTop2Update).
++__global__ void SqNorms(const float* __restrict__ d, int n, int dim,
++                        float* __restrict__ out) {
++  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n;
++       i += gridDim.x * blockDim.x) {
++    const float* row = d + (size_t)i * dim;
++    float acc = 0.0f;
++    for (int k = 0; k < dim; k++) acc += row[k] * row[k];
++    out[i] = acc;
++  }
++}
++
++// Row-wise: for each query row, scan a (n1 x tw) tile and merge into running
++// (best, second, idx). One thread per query, grid-stride.
++//
++// REDUCTION KEY (L2 mode; ANGULAR ranks on the raw inner product, as the
++// reference does). Ranking by the raw inner product only agrees with ranking by
++// distance when every candidate has the same norm. COLMAP's descriptors sit
++// NEAR its 512 convention but not exactly on it, and
++//   ||q - c||^2 = ||q||^2 + ||c||^2 - 2 q.c
++// so for a fixed query the distance-minimising candidate maximises
++//   key = 2 q.c - ||c||^2
++// which is what this kernel reduces on. Reducing on q.c instead silently
++// prefers longer candidates and disagrees with an exact brute-force matcher on
++// a thin band of near-ties.
++// The caller recovers the distance as ||q||^2 - key.
++//
++// Note this is exact in fp32 for COLMAP-scale descriptors: with ||d||^2 ~ 2^18
++// every intermediate stays below 2^24, so no mantissa bits are lost. This
++// assumes cuBLAS's default math mode. SGEMM then computes and accumulates in
++// FP32. A reduced-precision mode could round the keys. The differential fuzz
++// tests in cusift_matcher_test guard this. SqDistanceFromGemmKey clamps a
++// recovered distance at 0.
++//
++// CANONICAL TIE-BREAK: strictly better key, or an equal key at a LOWER index.
++// The column reduction merges in a shared-memory tree, so without this rule a
++// tie would resolve by thread layout; keys are integers of magnitude at most
++// about 2^18, so exact ties do occur, and the cross-check compares column
++// winners exactly.
++__device__ __forceinline__ bool CanonicallyBetter(float v, int i, float b,
++                                                  int bi) {
++  return v > b || (v == b && (bi < 0 || i < bi));
++}
++
++__global__ void RowTop2Update(const float* __restrict__ sim, int n1, int tw,
++                              int tileOff, const float* __restrict__ colSqNorm,
++                              float* __restrict__ best,
++                              float* __restrict__ second, int* __restrict__ idx,
++                              int* __restrict__ idx2) {
++  for (int q = blockIdx.x * blockDim.x + threadIdx.x; q < n1;
++       q += gridDim.x * blockDim.x) {
++    float b = best[q], s = second[q];
++    int bi = idx[q], si = idx2[q];
++    const float* row = sim + (size_t)q * tw;
++    for (int t = 0; t < tw; t++) {
++      // colSqNorm == nullptr selects raw-inner-product ranking, which is what
++      // COLMAP's exact brute-force reference and SiftGPU both do. Non-null
++      // selects distance ranking (COLMAP's faiss/index path). See matcher_gemm.h.
++      const float v = colSqNorm ? (2.0f * row[t] - colSqNorm[tileOff + t])
++                                : row[t];
++      const int t_glob = tileOff + t;
++      if (CanonicallyBetter(v, t_glob, b, bi)) {
++        s = b; si = bi; b = v; bi = t_glob;
++      } else if (CanonicallyBetter(v, t_glob, s, si)) {
++        s = v; si = t_glob;
++      }
++    }
++    best[q] = b; second[q] = s; idx[q] = bi; idx2[q] = si;
++  }
++}
++
++// Column-wise: best AND second-best query for each target column in the tile.
++// One block per column; block-stride rows; shared-mem reduction.
++//
++// Second-best is tracked (not just the best) because
++// the cross-check has to apply the ratio test in the REVERSE direction too, not
++// merely confirm mutual-best. Both of COLMAP's own matchers behave that way:
++// its CPU path runs FindBestMatchesOneWayIndex once per direction before
++// intersecting (colmap/feature/sift.cc, FindBestMatchesIndex), and SiftGPU
++// applies its distance and ratio thresholds in the column direction as well as
++// the row direction. Mutual-best alone is materially weaker: on repetitive
++// structure it admits matches whose reverse-direction runner-up is nearly as
++// close, which is exactly the spurious-match regime the ratio test suppresses.
++//
++// The reduction below is an independent implementation -- a standard top-2
++// merge -- written from the behavioural requirement, not ported from either
++// reference.
++//
++// Each column lives in exactly one tile, so a column's top-2 is complete within
++// its own tile -- no cross-tile merge is needed here (unlike the row direction).
++__global__ void ColTop2(const float* __restrict__ sim, int n1, int tw,
++                        const float* __restrict__ rowSqNorm,
++                        float* __restrict__ colBest,
++                        float* __restrict__ colSecond,
++                        int* __restrict__ colIdx) {
++  int c = blockIdx.x;
++  if (c >= tw) return;
++  float b = -FLT_MAX, s = -FLT_MAX; int bi = -1;
++  for (int r = threadIdx.x; r < n1; r += blockDim.x) {
++    // Mirror of the row key: for a fixed column the distance-minimising row
++    // maximises 2*sim - ||row||^2. The caller recovers the distance as
++    // ||col||^2 - key.
++    const float v = rowSqNorm ? (2.0f * sim[(size_t)r * tw + c] - rowSqNorm[r])
++                              : sim[(size_t)r * tw + c];
++    // Only the BEST needs an index-aware comparison. The runner-up's index is
++    // never used (callers read colSecond's value only), and max over
++    // values is order-independent, so the second is canonical by construction.
++    if (CanonicallyBetter(v, r, b, bi)) { s = b; b = v; bi = r; }
++    else if (v > s) { s = v; }
++  }
++  __shared__ float sb[256]; __shared__ float ss[256]; __shared__ int si[256];
++  sb[threadIdx.x] = b; ss[threadIdx.x] = s; si[threadIdx.x] = bi;
++  __syncthreads();
++  // Standard top-2 merge: the winner's best survives, and the second is the
++  // larger of (loser's best, both seconds). With the canonical comparison the
++  // result does not depend on which thread happened to scan which rows: ties
++  // go to the lowest row index, not the lowest threadIdx.x.
++  for (int off = blockDim.x / 2; off > 0; off >>= 1) {
++    if (threadIdx.x < off) {
++      const float ob = sb[threadIdx.x + off], os = ss[threadIdx.x + off];
++      const int oi = si[threadIdx.x + off];
++      const float mb = sb[threadIdx.x], ms = ss[threadIdx.x];
++      const int mi = si[threadIdx.x];
++      if (CanonicallyBetter(ob, oi, mb, mi)) {
++        sb[threadIdx.x] = ob;
++        si[threadIdx.x] = oi;
++        ss[threadIdx.x] = fmaxf(mb, fmaxf(ms, os));
++      } else {
++        ss[threadIdx.x] = fmaxf(ms, fmaxf(ob, os));
++      }
++    }
++    __syncthreads();
++  }
++  if (threadIdx.x == 0) {
++    colBest[c] = sb[0]; colSecond[c] = ss[0]; colIdx[c] = si[0];
++  }
++}
++
++__global__ void InitTop2(int n, float* best, float* second, int* idx,
++                        int* idx2) {
++  int i = blockIdx.x * blockDim.x + threadIdx.x;
++  if (i < n) {
++    best[i] = -FLT_MAX; second[i] = -FLT_MAX; idx[i] = -1; idx2[i] = -1;
++  }
++}
++
++// A per-pair `cublasCreate` and device-synchronizing `cudaMalloc`/`cudaFree`
++// would dominate the cost of a pair loop, so everything is hoisted into one
++// grow-only context, created on first use and
++// reused for every later pair. Buffers only ever grow, so a batch settles after
++// its largest pair. Owned by one GemmMatcher: one cuBLAS handle per matcher,
++// since cuBLAS handles are not safe to share across threads.
++struct GemmMatcherContext {
++  cublasHandle_t blas = nullptr;
++  float *d1 = nullptr, *d2 = nullptr, *dSim = nullptr;
++  float *dBest = nullptr, *dSecond = nullptr, *dColBest = nullptr;
++  float *dColSecond = nullptr;
++  float *d1Sq = nullptr, *d2Sq = nullptr;
++  unsigned char *d1U8 = nullptr, *d2U8 = nullptr;
++  int *dIdx = nullptr, *dIdx2 = nullptr, *dColIdx = nullptr;
++  int cap1 = 0, cap2 = 0, capTile = 0;
++  int device = -1;  // where the handle and buffers live
++
++  GemmMatcherContext() = default;
++  GemmMatcherContext(const GemmMatcherContext&) = delete;
++  GemmMatcherContext& operator=(const GemmMatcherContext&) = delete;
++
++  // Runs when the owning GemmMatcher is destroyed. Errors are ignored: there
++  // is nothing to do about a failed free in a destructor.
++  ~GemmMatcherContext() {
++    ScopedCudaDeviceNoThrow scoped(device);
++    ReleaseAll();
++  }
++
++  void ReleaseAll() {
++    Release(&d1); Release(&d2); Release(&dSim);
++    Release(&dBest); Release(&dSecond); Release(&dColBest);
++    Release(&dColSecond); Release(&d1Sq); Release(&d2Sq);
++    Release(&d1U8); Release(&d2U8);
++    Release(&dIdx); Release(&dIdx2); Release(&dColIdx);
++    if (blas) { cublasDestroy(blas); blas = nullptr; }
++    cap1 = cap2 = capTile = 0;
++  }
++
++  void Reserve(int n1, int n2, int tile) {
++    // A capacity is updated only after all of its buffers were allocated, so
++    // a failed allocation (which throws) never leaves a buffer smaller than
++    // its recorded capacity; the next call retries.
++    if (!blas) CheckCublas(cublasCreate(&blas), "cublasCreate");
++    if (n1 > cap1) {
++      Release(&d1); Release(&dBest); Release(&dSecond); Release(&dIdx);
++      Release(&dIdx2); Release(&d1Sq); Release(&d1U8);
++      Release(&dSim);   // dSim is cap1 x capTile -- both bounds matter
++      cap1 = 0;
++      safeCall(cudaMalloc(&d1U8, (size_t)n1 * 128 * sizeof(unsigned char)));
++      safeCall(cudaMalloc(&d1, (size_t)n1 * 128 * sizeof(float)));
++      safeCall(cudaMalloc(&dBest, (size_t)n1 * sizeof(float)));
++      safeCall(cudaMalloc(&dSecond, (size_t)n1 * sizeof(float)));
++      safeCall(cudaMalloc(&dIdx, (size_t)n1 * sizeof(int)));
++      safeCall(cudaMalloc(&dIdx2, (size_t)n1 * sizeof(int)));
++      safeCall(cudaMalloc(&d1Sq, (size_t)n1 * sizeof(float)));
++      cap1 = n1;
++    }
++    if (n2 > cap2) {
++      Release(&d2); Release(&dColBest); Release(&dColSecond);
++      Release(&dColIdx); Release(&d2Sq); Release(&d2U8);
++      cap2 = 0;
++      safeCall(cudaMalloc(&d2U8, (size_t)n2 * 128 * sizeof(unsigned char)));
++      safeCall(cudaMalloc(&d2, (size_t)n2 * 128 * sizeof(float)));
++      safeCall(cudaMalloc(&d2Sq, (size_t)n2 * sizeof(float)));
++      safeCall(cudaMalloc(&dColBest, (size_t)n2 * sizeof(float)));
++      safeCall(cudaMalloc(&dColSecond, (size_t)n2 * sizeof(float)));
++      safeCall(cudaMalloc(&dColIdx, (size_t)n2 * sizeof(int)));
++      cap2 = n2;
++    }
++    if (tile > capTile) { Release(&dSim); capTile = tile; }
++    if (!dSim) safeCall(cudaMalloc(&dSim, (size_t)cap1 * capTile * sizeof(float)));
++  }
++
++  template <typename T>
++  static void Release(T** p) {
++    if (*p) { cudaFree(*p); *p = nullptr; }
++  }
++};
++
++namespace {
++
++template <typename T>
++void Download(std::vector<T>& dst, const T* src, int n) {
++  safeCall(cudaMemcpy(dst.data(), src, (size_t)n * sizeof(T),
++                      cudaMemcpyDeviceToHost));
++}
++
++// Everything after the upload: the reductions, then the download of their
++// results.
++void ReduceUploaded(GemmMatcherContext& ctx, int n1, int n2, int distanceType,
++                    bool columns, GemmTop2& rows, GemmTop2& cols) {
++  const bool angular_mode = (distanceType == kGemmDistanceAngular);
++  const int TILE = 512;
++  float *d1 = ctx.d1, *d2 = ctx.d2, *dSim = ctx.dSim;
++  float *dBest = ctx.dBest, *dSecond = ctx.dSecond, *dColBest = ctx.dColBest;
++  float *dColSecond = ctx.dColSecond;
++  float *d1Sq = ctx.d1Sq, *d2Sq = ctx.d2Sq;
++  int *dIdx = ctx.dIdx, *dIdx2 = ctx.dIdx2, *dColIdx = ctx.dColIdx;
++
++  cublasHandle_t hb = ctx.blas;
++  const float one = 1.f, zero = 0.f;
++
++  InitTop2<<<(n1 + 255) / 256, 256>>>(n1, dBest, dSecond, dIdx, dIdx2);
++  // Squared norms drive the distance-ranked reduction key (see RowTop2Update).
++  // O(n*128) and computed once per call, negligible beside the GEMM.
++  SqNorms<<<(n1 + 255) / 256, 256>>>(d1, n1, 128, d1Sq);
++  SqNorms<<<(n2 + 255) / 256, 256>>>(d2, n2, 128, d2Sq);
++  checkMsg("InitTop2/SqNorms launch failed");
++
++  for (int off = 0; off < n2; off += TILE) {
++    int tw = (n2 - off < TILE) ? (n2 - off) : TILE;
++    // Row-major view: sim[q][t] = dot(D1[q], D2[off+t]).
++    // cuBLAS is column-major: compute simCM (tw x n1) = D2tile * D1^T via
++    //   C = A^T * B with A = D2tile (128 x tw CM == row-major tw x 128),
++    //   B = D1 (128 x n1 CM == row-major n1 x 128)
++    // then simCM(t, q) laid out col-major == row-major sim[q][t]. 
++    CheckCublas(cublasSgemm(hb, CUBLAS_OP_T, CUBLAS_OP_N, tw, n1, 128, &one,
++                            d2 + (size_t)off * 128, 128, d1, 128, &zero, dSim,
++                            tw),
++                "cublasSgemm");
++    RowTop2Update<<<256, 256>>>(dSim, n1, tw, off,
++                                angular_mode ? nullptr : d2Sq, dBest, dSecond,
++                                dIdx, dIdx2);
++    // Second-best per column comes from the same reduction pass as the best --
++    // one extra shared array and a few instructions, no extra kernel launch and
++    // no extra pass over dSim -- so the reverse ratio test is essentially free
++    // once the mutual check is already being computed.
++    if (columns)
++      ColTop2<<<tw, 256>>>(dSim, n1, tw, angular_mode ? nullptr : d1Sq,
++                           dColBest + off, dColSecond + off, dColIdx + off);
++    checkMsg("RowTop2Update/ColTop2 launch failed");
++  }
++  // The blocking downloads below wait for the kernels and report their errors.
++  rows.Resize(n1);
++  cols.Resize(columns ? n2 : 0);
++  Download(rows.best, dBest, n1);
++  Download(rows.second, dSecond, n1);
++  Download(rows.bestIdx, dIdx, n1);
++  Download(rows.sqNorm, d1Sq, n1);
++  if (columns) {
++    Download(cols.best, dColBest, n2);
++    Download(cols.second, dColSecond, n2);
++    Download(cols.bestIdx, dColIdx, n2);
++    Download(cols.sqNorm, d2Sq, n2);
++  }
++
++  // Nothing is freed here: the context owns the buffers and the handle for the
++  // life of the matcher. A batch of pairs settles on the largest pair.
++}
++
++}  // namespace
++
++GemmMatcher::GemmMatcher() : ctx_(new GemmMatcherContext) {}
++
++GemmMatcher::~GemmMatcher() = default;
++
++// The context on the calling thread's current device: one left on another
++// device by an earlier call is released there first.
++GemmMatcherContext& GemmMatcher::Context() {
++  GemmMatcherContext& ctx = *ctx_;
++  const int device = cusiftCurrentDevice();
++  if (ctx.device != device) {
++    if (ctx.device >= 0) {
++      ScopedCudaDevice previous(ctx.device);
++      ctx.ReleaseAll();
++    }
++    ctx.device = device;
++  }
++  return ctx;
++}
++
++void GemmMatcher::Reserve(int maxNumDescriptors) {
++  if (maxNumDescriptors > 0) {
++    Context().Reserve(maxNumDescriptors, maxNumDescriptors, 512);
++  }
++}
++
++void GemmMatcher::Top2(const unsigned char* h_desc1, int n1,
++                       const unsigned char* h_desc2, int n2, int distanceType,
++                       bool columns, GemmTop2& rows, GemmTop2& cols) {
++  rows.Clear();
++  cols.Clear();
++  // A side without descriptors has no candidates; a zero-sized grid would fail.
++  if (n1 <= 0 || n2 <= 0) return;
++  if (h_desc1 == nullptr || h_desc2 == nullptr) {
++    throw std::invalid_argument("cusift: GemmMatcher::Top2 got a null "
++                                "descriptor pointer for a non-empty side");
++  }
++  GemmMatcherContext& ctx = Context();
++  ctx.Reserve(n1, n2, 512);
++  // 128 B per descriptor instead of 512 B. The widening then happens on the
++  // device, where it is memory-bound noise beside the GEMM.
++  safeCall(cudaMemcpy(ctx.d1U8, h_desc1, (size_t)n1 * 128, cudaMemcpyHostToDevice));
++  safeCall(cudaMemcpy(ctx.d2U8, h_desc2, (size_t)n2 * 128, cudaMemcpyHostToDevice));
++  WidenU8<<<256, 256>>>(ctx.d1U8, n1, 128, ctx.d1);
++  WidenU8<<<256, 256>>>(ctx.d2U8, n2, 128, ctx.d2);
++  checkMsg("WidenU8 launch failed");
++  ReduceUploaded(ctx, n1, n2, distanceType, columns, rows, cols);
++}
+diff --git a/src/thirdparty/cusift/src/matcher_gemm.h b/src/thirdparty/cusift/src/matcher_gemm.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..59427c591a03d6497e556963686222ebe6fe0efd
+--- /dev/null
++++ b/src/thirdparty/cusift/src/matcher_gemm.h
+@@ -0,0 +1,87 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 Yonatan Simson (see ../LICENSE)
++
++#pragma once
++#include <memory>
++#include <vector>
++
++// Distance used to rank each descriptor's candidates. kL2 ranks on the true
++// distance, |d1|^2 + |d2|^2 - 2 d1.d2, and kAngular on the raw inner product
++// d1.d2, so when candidate norms differ the two can pick different winners
++// (RowTop2Update and ColTop2 rank kL2 on the mirrored key 2 d1.d2 - |c|^2, c
++// the candidate, for that reason). The caller's acceptance test then works in
++// the matching space: a ratio of distances and a unit-vector max distance
++// under kL2, a ratio of angles acos(d1.d2 / 512^2) and a max angle under
++// kAngular.
++//
++//   kL2      - what COLMAP's index-based matcher does (sift.cc,
++//              FindBestMatchesOneWayIndex).
++//   kAngular - what COLMAP's brute-force matcher and SiftGPU do, with a fixed
++//              descriptor norm.
++//
++// No SiftGPU code is copied or adapted here; kAngular reproduces its
++// observable behaviour.
++enum GemmDistanceType { kGemmDistanceL2 = 0, kGemmDistanceAngular = 1 };
++
++struct GemmMatcherContext;
++
++// Top-2 candidates per query descriptor, as reduction keys: the raw inner
++// product q.c under kAngular, and 2 q.c - |c|^2 under kL2 (so the squared
++// distance is sqNorm - key). A missing candidate has key -FLT_MAX, and
++// bestIdx is -1 when there is no candidate at all.
++struct GemmTop2 {
++  std::vector<float> best;
++  std::vector<float> second;
++  std::vector<int> bestIdx;
++  std::vector<float> sqNorm;  // |q|^2 of each query descriptor
++
++  void Resize(int n) {
++    best.resize(n);
++    second.resize(n);
++    bestIdx.resize(n);
++    sqNorm.resize(n);
++  }
++  void Clear() { Resize(0); }
++};
++
++// GEMM-class matcher (cuBLAS SGEMM + tiled top-2 reductions) for uint8
++// descriptors (row-major n x 128). Owns a cuBLAS handle and grow-only device
++// buffers, freed when it is destroyed; use one per thread. Not thread_local:
++// on Windows every CUDA call made from a thread-exit destructor fails
++// ("initialization error"), so buffers released there leaked.
++//
++// Default stream only: the cuBLAS handle keeps its default stream and every
++// kernel launch and copy uses the default stream too. cusift is built without
++// --default-stream per-thread, so that is the legacy default stream: Top2 is
++// serialised against all other blocking-stream work on the device, including
++// GemmMatchers on other threads, and returns once its results are on the host.
++class GemmMatcher {
++ public:
++  GemmMatcher();
++  ~GemmMatcher();
++  GemmMatcher(const GemmMatcher&) = delete;
++  GemmMatcher& operator=(const GemmMatcher&) = delete;
++
++  // Sizes the device buffers up front, for `maxNumDescriptors` per side.
++  // Optional but worth calling once when an upper bound is known: the buffers
++  // are otherwise grown on demand, and every growth does a batch of
++  // cudaFree/cudaMalloc. cudaFree synchronises the WHOLE DEVICE, so in a
++  // pipelined host (COLMAP runs verification and I/O alongside matching) that
++  // stalls unrelated queued work.
++  void Reserve(int maxNumDescriptors);
++
++  // Best and second-best candidate of every descriptor of side 1 among side 2
++  // (`rows`) and, when `columns` is set, of every descriptor of side 2 among
++  // side 1 (`cols`). Descriptors are uint8, row-major n x 128. Clears both
++  // outputs and fills them (their contents are unspecified if it throws); an
++  // empty side launches nothing. A descriptor pointer must be non-null when its
++  // side is non-empty. Ranking follows distanceType (see above); accepting a
++  // match from the result is up to the caller.
++  void Top2(const unsigned char* h_desc1, int n1,
++            const unsigned char* h_desc2, int n2, int distanceType,
++            bool columns, GemmTop2& rows, GemmTop2& cols);
++
++ private:
++  GemmMatcherContext& Context();
++  std::unique_ptr<GemmMatcherContext> ctx_;
++};

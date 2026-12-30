@@ -158,6 +158,10 @@ def main():
     for needle, part in FORBIDDEN_TEXT.items():
         if needle in exe_data:
             errors.append(f"{args.exe} contains {part} ({needle.decode()})")
+    # The graphics card must be able to find and match picture features.
+    for want in (b"Creating cusift GPU feature extractor", b"Creating cusift GEMM feature matcher"):
+        if want not in exe_data:
+            errors.append(f"{args.exe} was built without cusift ({want.decode()})")
     for want in ("cudss64_", "cudart64_", "cublas64_", "cusparse64_", "cusolver64_"):
         if not any(n.startswith(want) for n in needed):
             errors.append(f"{want}*.dll is not used: the graphics card would not solve")

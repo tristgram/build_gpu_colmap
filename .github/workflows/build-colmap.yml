@@ -91,7 +91,7 @@ jobs:
             cudss: true
             caspar: false
             gui: false
-            name: "Windows CUDA12.8+cuDSS clean"
+            name: "Windows CUDA12.8+cuDSS clean cusift"
 
     steps:
       - name: Checkout repository
@@ -532,6 +532,10 @@ jobs:
             --vcpkg-share build/vcpkg_installed/x64-windows/share `
             --license-file "colmap=third_party/colmap/COPYING.txt" `
             --license-file "ceres-solver=third_party/ceres-solver/LICENSE" `
+            --license-file "cusift=third_party/colmap/src/thirdparty/cusift/LICENSE" `
+            --license-file "cusift-cudasift=third_party/colmap/src/thirdparty/cusift/LICENSE.CudaSift" `
+            --license-file "cusift-vlfeat=third_party/colmap/src/thirdparty/cusift/LICENSE.VLFeat" `
+            --license-file "openimageio-third-party=licenses/OpenImageIO-3.0.9.1-THIRD-PARTY.md" `
             --license-file "vlfeat=third_party/colmap/src/thirdparty/VLFeat/LICENSE" `
             --license-file "poissonrecon=third_party/colmap/src/thirdparty/PoissonRecon/LICENSE" `
             --license-file "poselib=build/colmap/_deps/poselib-src/LICENSE" `
@@ -755,6 +759,7 @@ jobs:
             --cudss "${{ matrix.cudss }}" \
             --gui "${{ matrix.gui }}" \
             --clean "${{ steps.clean.outcome == 'success' }}" \
+            --cusift "${{ runner.os == 'Windows' }}" \
             --cuda-arch "75;80;86;89;90"
 
       - name: Upload COLMAP to release (Linux)

@@ -27,7 +27,7 @@ if(FOUND)
 endif()
 
 # And the parts that must be in it.
-foreach(PATTERN "COLMAP_CUDA_ENABLED" "metis[.]lib" "cudss[.]lib")
+foreach(PATTERN "COLMAP_CUDA_ENABLED" "COLMAP_CUSIFT_ENABLED" "cublas[.]lib" "metis[.]lib" "cudss[.]lib")
     file(STRINGS "${NINJA_FILE}" LINES LIMIT_COUNT 1 REGEX "${PATTERN}")
     if(NOT LINES)
         message(FATAL_ERROR "COLMAP would be built without ${PATTERN}")

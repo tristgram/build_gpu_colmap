@@ -420,6 +420,9 @@ if(BUILD_COLMAP)
         # headers MSVC-safe.
         PATCH_COMMAND ${CMAKE_COMMAND}
             -DCOLMAP_SOURCE_DIR=${CMAKE_SOURCE_DIR}/third_party/colmap
+            -P ${CMAKE_SOURCE_DIR}/cmake/patch_colmap_cusift.cmake
+        COMMAND ${CMAKE_COMMAND}
+            -DCOLMAP_SOURCE_DIR=${CMAKE_SOURCE_DIR}/third_party/colmap
             -DCOLMAP_RELEASE_VERSION:STRING=${COLMAP_RELEASE_VERSION}
             -P ${CMAKE_SOURCE_DIR}/cmake/patch_colmap_version.cmake
         COMMAND ${CMAKE_COMMAND}
@@ -452,6 +455,8 @@ if(BUILD_COLMAP)
             # Take Zero: CGAL is GPL, LSD is AGPL; Intake uses neither.
             -DCGAL_ENABLED=OFF
             -DLSD_ENABLED=OFF
+            # SIFT on NVIDIA cards in place of SiftGPU, see docs/CUSIFT.md.
+            -DCUSIFT_ENABLED=ON
             -DTESTS_ENABLED=OFF
             -DX_VCPKG_APPLOCAL_DEPS_INSTALL=ON
             ${COLMAP_CASPAR_ARGS}

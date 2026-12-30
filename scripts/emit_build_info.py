@@ -82,6 +82,7 @@ def main():
     ap.add_argument("--gui", default="false")
     ap.add_argument("--cuda-arch", default="")
     ap.add_argument("--clean", default="false")
+    ap.add_argument("--cusift", default="false")
     args = ap.parse_args()
 
     cuda_on = bool(args.cuda_version) and args.cuda_version.lower() != "none"
@@ -105,6 +106,7 @@ def main():
         },
         "features": {
             "caspar": _bool(args.caspar),
+            "cusift": _bool(args.cusift),
             "gui": _bool(args.gui),
         },
         # True: no SiftGPU, CGAL, LSD or SuiteSparse inside (checked after the build).
