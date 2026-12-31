@@ -30,8 +30,8 @@ FORBIDDEN_FILES = (
     r"suitesparse|graphblas|lagraph|spex|gmp|gmpxx|mpfr|freeimage|glew|siftgpu|qt[56])"
 )
 
-# Text that is only in the program when that part was compiled in. The first
-# three are how the compiler writes the names of SiftGPU's and CGAL's classes.
+# Text that is only in the program when that part was compiled in. The names with
+# a number in front are how the compiler writes the names of classes and functions.
 FORBIDDEN_TEXT = {
     b"7SiftGPU": "SiftGPU",
     b"12SiftMatchGPU": "SiftGPU",
@@ -39,7 +39,12 @@ FORBIDDEN_TEXT = {
     b"SiftGPU Usage": "SiftGPU",
     b"LSD Error": "LSD",
     b"cholmod_": "CHOLMOD",
-    b"SuiteSparseQR": "SPQR",
+    # Not the bare name: without SPQR Ceres still has an empty function called
+    # ComputeCovarianceValuesUsingSuiteSparseQR. These are SPQR's own functions, and
+    # what Ceres says after calling it.
+    b"13SuiteSparseQR": "SPQR",
+    b"SuiteSparseQR_": "SPQR",
+    b"SuiteSparseQR returned": "SPQR",
 }
 
 # Every Linux with glibc has these; libgomp1 may have to be installed. libcuda
