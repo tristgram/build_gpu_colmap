@@ -34,6 +34,11 @@ on:
         description: 'Build with cuDSS'
         type: boolean
         default: false
+      system:
+        description: 'What to build for'
+        type: choice
+        options: [windows, linux]
+        default: windows
 
 env:
   # vcpkg binary caching via the GitHub Actions cache backend. Workflow-level
@@ -46,11 +51,25 @@ jobs:
   # does it give the right answers?
   solver-check:
     name: "Check the replacement solver"
-    runs-on: windows-2022
+    runs-on: ${{ inputs.system == 'linux' && 'ubuntu-22.04' || 'windows-2022' }}
     steps:
       - uses: actions/checkout@v4
+      - name: Compile and run (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          git clone --quiet --depth 1 --branch 3.4.1 https://gitlab.com/libeigen/eigen.git "$RUNNER_TEMP/eigen"
+          mkdir -p checks/colmap/optim
+          cp cmake/clean/sparse_cholesky.* checks/colmap/optim/
+          # First with Eigen's own checks on, then as in the real build.
+          for define in -DCHECKS_ON -DNDEBUG; do
+            g++ -std=c++17 -O2 -fopenmp $define -I checks -I "$RUNNER_TEMP/eigen" \
+              checks/sparse_cholesky_check.cc checks/colmap/optim/sparse_cholesky.cc -o solver_check
+            ./solver_check
+          done
       - uses: ilammy/msvc-dev-cmd@v1
-      - name: Compile and run
+        if: runner.os == 'Windows'
+      - name: Compile and run (Windows)
+        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -74,7 +93,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Take Zero / Intake variant: the ONLY build this fork produces.
+          # Take Zero / Intake variant: the ONLY build this fork produces, for Windows,
+          # or for Linux when a run by hand asks for it (one of the two rows below).
+          # ubuntu-22.04 so that it also starts on Debian 12 (glibc 2.36).
           # Caspar is deliberately OFF: Intake solves with the OPENCV camera model, which Caspar
           # does not support, and dropping it also drops the Symforce LGPL-adjacent code from the
           # shipped binary. Ceres master + cuDSS provides the (verified 9.7x) GPU bundle adjustment.
@@ -85,13 +106,9 @@ jobs:
           # ~20+ min, a brownout (or a github.com Actions outage - check githubstatus.com) is why;
           # re-dispatch later. Before the image disappears for good, either upstream fixes the flang
           # path or pin CMAKE_Fortran_COMPILER to gfortran on the 2025 image.
-          - os: windows-2022
-            cuda: true
-            cuda_version: '12.8.1'
-            cudss: true
-            caspar: false
-            gui: false
-            name: "Windows CUDA12.8+cuDSS clean cusift"
+          ${{ fromJSON(inputs.system == 'linux'
+          && '[{"os":"ubuntu-22.04","cuda":true,"cuda_version":"12.8.1","cudss":true,"caspar":false,"gui":false,"name":"Linux CUDA12.8+cuDSS clean cusift"}]'
+          || '[{"os":"windows-2022","cuda":true,"cuda_version":"12.8.1","cudss":true,"caspar":false,"gui":false,"name":"Windows CUDA12.8+cuDSS clean cusift"}]') }}
 
     steps:
       - name: Checkout repository
@@ -267,7 +284,7 @@ jobs:
           sudo apt-get install -y \
             curl zip unzip tar pkg-config \
             autoconf autoconf-archive automake libtool make \
-            ninja-build ccache \
+            ninja-build ccache patchelf \
             libgl-dev libgl1-mesa-dev libglu1-mesa-dev libglew-dev \
             libxmu-dev libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev \
             libomp-dev
@@ -545,6 +562,32 @@ jobs:
             --license-file "nvidia-cudss=$env:CUDSS_ROOT/LICENSE*"
           if ($LASTEXITCODE -ne 0) { exit 1 }
 
+      - name: Keep only what is needed and may be handed on (Linux)
+        id: clean_linux
+        if: runner.os == 'Linux'
+        continue-on-error: true
+        run: |
+          python3 scripts/keep_clean_bundle_linux.py \
+            --root build/install/colmap \
+            --lib-dir "${CUDA_PATH:-/usr/local/cuda}/lib64" \
+            --lib-dir "$CUDSS_ROOT/lib/12" \
+            --lib-dir "$CUDSS_ROOT/lib" \
+            --vcpkg-share build/vcpkg_installed/x64-linux/share \
+            --license-file "colmap=third_party/colmap/COPYING.txt" \
+            --license-file "ceres-solver=third_party/ceres-solver/LICENSE" \
+            --license-file "cusift=third_party/colmap/src/thirdparty/cusift/LICENSE" \
+            --license-file "cusift-cudasift=third_party/colmap/src/thirdparty/cusift/LICENSE.CudaSift" \
+            --license-file "cusift-vlfeat=third_party/colmap/src/thirdparty/cusift/LICENSE.VLFeat" \
+            --license-file "openimageio-third-party=licenses/OpenImageIO-3.0.9.1-THIRD-PARTY.md" \
+            --license-file "vlfeat=third_party/colmap/src/thirdparty/VLFeat/LICENSE" \
+            --license-file "poissonrecon=third_party/colmap/src/thirdparty/PoissonRecon/LICENSE" \
+            --license-file "poselib=build/colmap/_deps/poselib-src/LICENSE" \
+            --license-file "faiss=build/colmap/_deps/faiss-src/LICENSE" \
+            --license-file "onnxruntime=build/colmap/_deps/onnxruntime-src/LICENSE" \
+            --license-file "onnxruntime-third-party=build/colmap/_deps/onnxruntime-src/ThirdPartyNotices.txt" \
+            --license-file "gcc-runtime=/usr/share/doc/libgfortran5/copyright" \
+            --license-file "nvidia-cudss=$CUDSS_ROOT/LICENSE*"
+
       # ==================== Verify Caspar ====================
       - name: Verify Caspar export (Windows)
         if: matrix.caspar && runner.os == 'Windows'
@@ -741,7 +784,7 @@ jobs:
           CUDSS_SUFFIX="${{ matrix.cudss && '-cuDSS' || '' }}"
           CASPAR_SUFFIX="${{ matrix.caspar && '-Caspar' || '' }}"
           GUI_SUFFIX="${{ matrix.gui && '-GUI' || '' }}"
-          CLEAN_SUFFIX="${{ steps.clean.outcome == 'success' && '-clean' || '-REJECTED' }}"
+          CLEAN_SUFFIX="${{ (steps.clean.outcome == 'success' || steps.clean_linux.outcome == 'success') && '-clean' || '-REJECTED' }}"
           echo "name=COLMAP-${VERSION}-${{ matrix.os }}-${CUDA_SUFFIX}${CUDSS_SUFFIX}${CASPAR_SUFFIX}${GUI_SUFFIX}${CLEAN_SUFFIX}" >> $GITHUB_OUTPUT
 
       - name: Generate build metadata
@@ -758,12 +801,12 @@ jobs:
             --caspar "${{ matrix.caspar }}" \
             --cudss "${{ matrix.cudss }}" \
             --gui "${{ matrix.gui }}" \
-            --clean "${{ steps.clean.outcome == 'success' }}" \
-            --cusift "${{ runner.os == 'Windows' }}" \
+            --clean "${{ steps.clean.outcome == 'success' || steps.clean_linux.outcome == 'success' }}" \
+            --cusift true \
             --cuda-arch "75;80;86;89;90"
 
       - name: Upload COLMAP to release (Linux)
-        if: inputs.release_tag != '' && runner.os == 'Linux'
+        if: inputs.release_tag != '' && runner.os == 'Linux' && steps.clean_linux.outcome == 'success'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -795,8 +838,8 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
-      - name: The bundle must be clean (Windows)
-        if: runner.os == 'Windows' && steps.clean.outcome != 'success'
+      - name: The bundle must be clean
+        if: steps.clean.outcome != 'success' && steps.clean_linux.outcome != 'success'
         shell: bash
         run: |
           echo "ERROR: see the step that keeps only what is needed. Do not use this build."

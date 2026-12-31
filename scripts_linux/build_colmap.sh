@@ -211,9 +211,9 @@ echo -e "${GREEN}Configuring CMake for COLMAP...${NC}"
 cd "$BUILD_DIR"
 # Set vcpkg manifest features based on CUDA
 if [ "$CUDA_ENABLED" = "ON" ]; then
-    VCPKG_FEATURES="cgal;cuda"
+    VCPKG_FEATURES="cuda"
 else
-    VCPKG_FEATURES="cgal"
+    VCPKG_FEATURES=""
 fi
 
 cmake .. \

@@ -12,9 +12,9 @@ set(FOUND "")
 foreach(PATTERN
         "SiftGPU"
         "[/\\]LSD[/\\]"
-        "glew32"
-        "(cholmod|spqr|umfpack|klu|camd|ccolamd|suitesparseconfig)[a-z0-9_-]*[.]lib"
-        "(gmp|gmpxx|mpfr)[a-z0-9_-]*[.]lib"
+        "glew32|libGLEW"
+        "(cholmod|spqr|umfpack|klu|camd|ccolamd|suitesparseconfig)[a-z0-9_-]*[.](lib|a|so)"
+        "(gmp|gmpxx|mpfr)[a-z0-9_-]*[.]lib|lib(gmp|gmpxx|mpfr)[.](a|so)"
         "COLMAP_(GPU|LSD|CGAL)_ENABLED"
         "Qt[56](Core|Gui|Widgets|OpenGL)")
     file(STRINGS "${NINJA_FILE}" LINES LIMIT_COUNT 1 REGEX "${PATTERN}")
@@ -27,7 +27,7 @@ if(FOUND)
 endif()
 
 # And the parts that must be in it.
-foreach(PATTERN "COLMAP_CUDA_ENABLED" "COLMAP_CUSIFT_ENABLED" "cublas[.]lib" "metis[.]lib" "cudss[.]lib")
+foreach(PATTERN "COLMAP_CUDA_ENABLED" "COLMAP_CUSIFT_ENABLED" "cublas[.](lib|so)" "metis[.](lib|a)" "cudss[.](lib|so)")
     file(STRINGS "${NINJA_FILE}" LINES LIMIT_COUNT 1 REGEX "${PATTERN}")
     if(NOT LINES)
         message(FATAL_ERROR "COLMAP would be built without ${PATTERN}")
