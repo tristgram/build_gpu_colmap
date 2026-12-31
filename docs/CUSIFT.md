@@ -29,14 +29,16 @@ The files in `src/thirdparty/cusift` are unchanged.
 
 ## How to use it
 
-    colmap feature_extractor --FeatureExtraction.type CUSIFT ...
-    colmap sequential_matcher --FeatureMatching.type CUSIFT_GEMM ...
+    colmap feature_extractor --FeatureExtraction.type CUSIFT --FeatureExtraction.use_gpu 1 ...
+    colmap sequential_matcher --FeatureMatching.type CUSIFT_GEMM --FeatureMatching.use_gpu 1 ...
 
-It needs an NVIDIA card. Without one, use the types `SIFT` and `SIFT_BRUTEFORCE`
+Always say `use_gpu`: without SiftGPU it is off by default, for finding and for
+matching. It needs an NVIDIA card. Without one, use the types `SIFT` and `SIFT_BRUTEFORCE`
 with `use_gpu 0`: they work on the processor. The features are ordinary SIFT
 features, so both ways can read each other's database.
 
 ## The other changes to COLMAP
 
 `cmake/patch_colmap_clean.cmake` takes out SiftGPU and CHOLMOD; its first lines
-say how. It also lets matching use the graphics card without SiftGPU. CGAL and LSD are switched off in `CMakeLists.txt`.
+say how. It also lets matching use the graphics card without SiftGPU. CGAL and
+LSD are switched off in `CMakeLists.txt`.
