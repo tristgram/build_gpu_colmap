@@ -67,6 +67,12 @@ replace_once("cmake/FindDependencies.cmake"
     "if(OPENGL_ENABLED OR CUDA_ENABLED)"
     "if(OPENGL_ENABLED) # Take Zero: CUDA alone does not bring in SiftGPU")
 
+# Finding features already asks for CUDA or OpenGL here, matching only for what
+# came with SiftGPU, and would turn the graphics card down.
+replace_once("src/colmap/feature/matcher.cc"
+    "#ifndef COLMAP_GPU_ENABLED"
+    "#if !defined(COLMAP_GPU_ENABLED) && !defined(COLMAP_CUDA_ENABLED)")
+
 replace_once("cmake/FindDependencies.cmake"
     "find_package(CHOLMOD REQUIRED)"
     "# Take Zero: no CHOLMOD, see src/colmap/optim/sparse_cholesky.h")

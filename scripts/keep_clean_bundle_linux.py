@@ -139,6 +139,10 @@ def main():
             for want in (b"Creating cusift GPU feature extractor", b"Creating cusift GEMM feature matcher"):
                 if want not in data:
                     errors.append(f"colmap was built without cusift ({want.decode()})")
+            # These messages are only compiled in when that step always refuses the card.
+            for refusal in (b"Cannot use GPU feature extraction without", b"Cannot use GPU feature matching without"):
+                if refusal in data:
+                    errors.append(f"colmap refuses the graphics card ({refusal.decode()})")
     for want in ("libcudss.so", "libcudart.so", "libcublas.so", "libcusparse.so", "libcusolver.so"):
         if not any(os.path.basename(p).startswith(want) for p in files):
             errors.append(f"{want} is not used: the graphics card would not solve")

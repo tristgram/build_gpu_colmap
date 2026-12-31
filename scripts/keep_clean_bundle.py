@@ -162,6 +162,10 @@ def main():
     for want in (b"Creating cusift GPU feature extractor", b"Creating cusift GEMM feature matcher"):
         if want not in exe_data:
             errors.append(f"{args.exe} was built without cusift ({want.decode()})")
+    # These messages are only compiled in when that step always refuses the card.
+    for refusal in (b"Cannot use GPU feature extraction without", b"Cannot use GPU feature matching without"):
+        if refusal in exe_data:
+            errors.append(f"{args.exe} refuses the graphics card ({refusal.decode()})")
     for want in ("cudss64_", "cudart64_", "cublas64_", "cusparse64_", "cusolver64_"):
         if not any(n.startswith(want) for n in needed):
             errors.append(f"{want}*.dll is not used: the graphics card would not solve")

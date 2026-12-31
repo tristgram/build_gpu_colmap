@@ -39,4 +39,4 @@ features, so both ways can read each other's database.
 ## The other changes to COLMAP
 
 `cmake/patch_colmap_clean.cmake` takes out SiftGPU and CHOLMOD; its first lines
-say how. CGAL and LSD are switched off in `CMakeLists.txt`.
+say how. It also lets matching use the graphics card without SiftGPU. CGAL and LSD are switched off in `CMakeLists.txt`.
