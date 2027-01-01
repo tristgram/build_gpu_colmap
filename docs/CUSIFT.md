@@ -41,4 +41,5 @@ features, so both ways can read each other's database.
 
 `cmake/patch_colmap_clean.cmake` takes out SiftGPU and CHOLMOD; its first lines
 say how. It also lets matching use the graphics card without SiftGPU. CGAL and
-LSD are switched off in `CMakeLists.txt`.
+LSD are switched off in `CMakeLists.txt`, and so is ONNX Runtime: the learned
+features and matchers (ALIKED, LightGlue) are not in this build.

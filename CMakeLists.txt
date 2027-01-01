@@ -457,6 +457,8 @@ if(BUILD_COLMAP)
             -DLSD_ENABLED=OFF
             # SIFT on NVIDIA cards in place of SiftGPU, see docs/CUSIFT.md.
             -DCUSIFT_ENABLED=ON
+            # No ONNX Runtime: only the learned features (ALIKED, LightGlue) ask for it.
+            -DONNX_ENABLED=OFF
             -DTESTS_ENABLED=OFF
             -DX_VCPKG_APPLOCAL_DEPS_INSTALL=ON
             ${COLMAP_CASPAR_ARGS}

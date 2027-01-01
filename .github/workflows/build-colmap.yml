@@ -557,8 +557,6 @@ jobs:
             --license-file "poissonrecon=third_party/colmap/src/thirdparty/PoissonRecon/LICENSE" `
             --license-file "poselib=build/colmap/_deps/poselib-src/LICENSE" `
             --license-file "faiss=build/colmap/_deps/faiss-src/LICENSE" `
-            --license-file "onnxruntime=build/colmap/_deps/onnxruntime-src/LICENSE" `
-            --license-file "onnxruntime-third-party=build/colmap/_deps/onnxruntime-src/ThirdPartyNotices.txt" `
             --license-file "nvidia-cudss=$env:CUDSS_ROOT/LICENSE*"
           if ($LASTEXITCODE -ne 0) { exit 1 }
 
@@ -583,8 +581,6 @@ jobs:
             --license-file "poissonrecon=third_party/colmap/src/thirdparty/PoissonRecon/LICENSE" \
             --license-file "poselib=build/colmap/_deps/poselib-src/LICENSE" \
             --license-file "faiss=build/colmap/_deps/faiss-src/LICENSE" \
-            --license-file "onnxruntime=build/colmap/_deps/onnxruntime-src/LICENSE" \
-            --license-file "onnxruntime-third-party=build/colmap/_deps/onnxruntime-src/ThirdPartyNotices.txt" \
             --license-file "gcc-runtime=/usr/share/doc/libgfortran5/copyright" \
             --license-file "nvidia-cudss=$CUDSS_ROOT/LICENSE*"
 

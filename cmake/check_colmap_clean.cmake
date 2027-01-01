@@ -26,6 +26,12 @@ if(FOUND)
     message(FATAL_ERROR "COLMAP would be built with parts we may not hand on: ${FOUND}")
 endif()
 
+# Free to hand on, but this build is meant to be without it.
+file(STRINGS "${NINJA_FILE}" LINES LIMIT_COUNT 1 REGEX "COLMAP_ONNX_ENABLED|onnxruntime[.](lib|so|dll)")
+if(LINES)
+    message(FATAL_ERROR "COLMAP would be built with ONNX Runtime")
+endif()
+
 # And the parts that must be in it.
 foreach(PATTERN "COLMAP_CUDA_ENABLED" "COLMAP_CUSIFT_ENABLED" "cublas[.](lib|so)" "metis[.](lib|a)" "cudss[.](lib|so)")
     file(STRINGS "${NINJA_FILE}" LINES LIMIT_COUNT 1 REGEX "${PATTERN}")
